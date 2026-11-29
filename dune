@@ -41,6 +41,11 @@
  (modules daemon)
  (libraries spec policies envfile sched exec heartbeat unix))
 
+(library
+ (name obs_config)
+ (modules obs_config)
+ (libraries unix digestif.ocaml eqaf))
+
 (executable
  (name pp_cron)
  (modules pp_cron)
@@ -51,6 +56,11 @@
  (modules test_spec)
  (libraries spec policies envfile triage outbox sched exec heartbeat daemon unix)
  (deps pp_cron.exe (glob_files jobs/*.sexp)))
+
+(test
+ (name test_obs_config)
+ (modules test_obs_config)
+ (libraries obs_config alcotest))
 
 ; card a88d99 asks for the daemon-side binary to be named pp-cron.exe.
 (rule

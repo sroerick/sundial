@@ -37,6 +37,16 @@
  (libraries spec sched))
 
 (library
+ (name pg_wire)
+ (modules pg_wire)
+ (libraries eio eio.unix unix uri digestif.ocaml base64 eqaf mirage-crypto-rng.unix))
+
+(library
+ (name http_client)
+ (modules http_client)
+ (libraries eio tls tls-eio ca-certs-nss uri mirage-crypto-rng.unix))
+
+(library
  (name daemon)
  (modules daemon)
  (libraries spec policies envfile sched exec heartbeat unix))

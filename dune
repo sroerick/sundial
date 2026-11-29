@@ -37,6 +37,11 @@
  (libraries spec sched))
 
 (library
+ (name wire)
+ (modules wire)
+ (libraries spec heartbeat yojson unix))
+
+(library
  (name pg_wire)
  (modules pg_wire)
  (libraries eio eio.unix unix uri digestif.ocaml base64 eqaf mirage-crypto-rng.unix))
@@ -61,6 +66,11 @@
  (modules test_spec)
  (libraries spec policies envfile triage outbox sched exec heartbeat daemon unix)
  (deps pp_cron.exe (glob_files jobs/*.sexp)))
+
+(test
+ (name test_wire)
+ (modules test_wire)
+ (libraries wire spec heartbeat yojson unix))
 
 ; card a88d99 asks for the daemon-side binary to be named pp-cron.exe.
 (rule

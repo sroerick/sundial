@@ -640,6 +640,13 @@
           `saguaro/ops/backup-conversations.sh`. Its `box` id is assigned at
           install; the file carries no host.
        |)))
+  (* agent note (|2026-11-28 DAEMON RUN+STATUS: `pp-cron run` and `pp-cron status`
+     now ship in sundial/daemon.ml + sundial/pp_cron.ml over the local file store
+     (runs/, outbox/, spool/, status.json, heartbeat.json, last-fired.sexp,
+     running.sexp, pid), using non-blocking Exec.spawn/poll/request_kill,
+     Sched's min-heap/replay, Policies' overlap/catch-up/retry rules, SIGHUP
+     fail-closed reload, and crash finalization. SQLite (section store) and
+     the remote HTTP outbox shipper remain planned.|) *)
   (smoke "pp-cron check sundial/jobs accepts the declared factory-monitor and backup-agent-memory jobs")
   (smoke "backup-conversations.sh drops an archive tar -tzf will not list and keeps a listed one at mode 0600 (saguaro/ops/test-backup.sh)")
   (smoke "factory-monitor labels log mentions, never executed checks (saguaro/ops/test-monitor.py)"))

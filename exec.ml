@@ -17,6 +17,18 @@ type result = {
   timed_out : bool;
 }
 
+type running = {
+  pid : int;
+  started : float;
+  timeout : float;
+  grace : float;
+  spool : string;
+  ok_codes : int list;
+  mutable timed_out : bool;
+  mutable kill_deadline : float option;
+  mutable killed_by_policy : bool;
+}
+
 let counter = ref 0
 
 let spool_path dir name =
@@ -46,12 +58,13 @@ let read_tail path cap =
       fill 0);
   (Bytes.sub_string buf 0 len, total)
 
-let run ?(grace = 10.) ?(spool_dir = "/var/db/pp-cron/spool")
+(** Start [cmd] in a new process group with stdout/stderr redirected to a spool file. *)
+let spawn ?(grace = 10.) ?(spool_dir = "/var/db/pp-cron/spool")
     ?(ok_codes : int list = []) ?(env : (string * string) list option = None)
-    ?(name = "run") ~(timeout : float) ~(cmd : string list) () : result =
+    ?(name = "run") ~(timeout : float) ~(cmd : string list) () : running =
   let prog =
     match cmd with
-    | [] -> invalid_arg "Exec.run: empty cmd"
+    | [] -> invalid_arg "Exec.spawn: empty cmd"
     | p :: _ -> p
   in
   let argv = Array.of_list cmd in
@@ -64,7 +77,6 @@ let run ?(grace = 10.) ?(spool_dir = "/var/db/pp-cron/spool")
   let spool = spool_path spool_dir name in
   let fd = Unix.openfile spool [ Unix.O_RDWR; Unix.O_CREAT; Unix.O_TRUNC ] 0o600 in
   let started = Unix.gettimeofday () in
-  let timed_out = ref false in
   let pid = Unix.fork () in
   if pid = 0 then begin
     (try ignore (Unix.setsid ()) with Unix.Unix_error _ -> ());
@@ -74,37 +86,26 @@ let run ?(grace = 10.) ?(spool_dir = "/var/db/pp-cron/spool")
     try Unix.execvpe prog argv envp with _ -> Unix._exit 127
   end;
   Unix.close fd;
-  let rec reap () =
-    match Unix.waitpid [ Unix.WNOHANG ] pid with
-    | 0, _ ->
-      if Unix.gettimeofday () -. started >= timeout then terminate ()
-      else begin
-        Unix.sleepf 0.01;
-        reap ()
-      end
-    | _, status -> status
-  and terminate () =
-    timed_out := true;
-    kill_group pid Sys.sigterm;
-    let deadline = Unix.gettimeofday () +. grace in
-    let rec wait_kill () =
-      match Unix.waitpid [ Unix.WNOHANG ] pid with
-      | 0, _ ->
-        if Unix.gettimeofday () >= deadline then begin
-          kill_group pid Sys.sigkill;
-          let _, status = Unix.waitpid [] pid in
-          status
-        end
-        else begin
-          Unix.sleepf 0.02;
-          wait_kill ()
-        end
-      | _, status -> status
-    in
-    wait_kill ()
-  in
-  let status = reap () in
-  let finished = Unix.gettimeofday () in
+  { pid;
+    started;
+    timeout;
+    grace;
+    spool;
+    ok_codes;
+    timed_out = false;
+    kill_deadline = None;
+    killed_by_policy = false }
+
+(** Send SIGTERM to the running process group and arm the SIGKILL grace deadline. *)
+let request_kill ?(grace = 10.) ?(by_policy = false) ~(now : float) (r : running) =
+  match r.kill_deadline with
+  | Some _ -> ()
+  | None ->
+    kill_group r.pid Sys.sigterm;
+    r.kill_deadline <- Some (now +. grace);
+    if by_policy then r.killed_by_policy <- true
+
+let finish_process ~(now : float) (r : running) status : result =
   let exit, signal =
     match status with
     | Unix.WEXITED n -> (Some n, None)
@@ -112,21 +113,58 @@ let run ?(grace = 10.) ?(spool_dir = "/var/db/pp-cron/spool")
     | Unix.WSTOPPED s -> (None, Some s)
   in
   let verdict =
-    if !timed_out then `Timeout
+    if r.timed_out then `Timeout
+    else if r.killed_by_policy then Policies.killed_verdict
     else
       match exit with
-      | Some n -> Policies.verdict_of_exit ~ok_codes n
+      | Some n -> Policies.verdict_of_exit ~ok_codes:r.ok_codes n
       | None ->
         `Failed (Printf.sprintf "signal %d" (Option.value signal ~default:0))
   in
-  let log_tail, log_bytes = read_tail spool Spec.log_tail_cap in
-  (try Sys.remove spool with Sys_error _ -> ());
-  { pid;
-    started;
-    finished;
+  let log_tail, log_bytes =
+    try read_tail r.spool Spec.log_tail_cap with Unix.Unix_error _ -> ("", 0)
+  in
+  (try Sys.remove r.spool with Sys_error _ -> ());
+  { pid = r.pid;
+    started = r.started;
+    finished = now;
     exit;
     signal;
     verdict;
     log_tail;
     log_bytes;
-    timed_out = !timed_out }
+    timed_out = r.timed_out }
+
+(** Non-blocking poll of a running child, enforcing timeout and grace SIGKILL. *)
+let poll ~(now : float) (r : running) : result option =
+  match Unix.waitpid [ Unix.WNOHANG ] r.pid with
+  | 0, _ -> (
+    match r.kill_deadline with
+    | Some dl when now >= dl -> (
+      kill_group r.pid Sys.sigkill;
+      match Unix.waitpid [ Unix.WNOHANG ] r.pid with
+      | 0, _ -> None
+      | _, status -> Some (finish_process ~now r status))
+    | Some _ -> None
+    | None ->
+      if now -. r.started >= r.timeout then begin
+        r.timed_out <- true;
+        kill_group r.pid Sys.sigterm;
+        r.kill_deadline <- Some (now +. r.grace)
+      end;
+      None)
+  | _, status -> Some (finish_process ~now r status)
+
+let run ?(grace = 10.) ?(spool_dir = "/var/db/pp-cron/spool")
+    ?(ok_codes : int list = []) ?(env : (string * string) list option = None)
+    ?(name = "run") ~(timeout : float) ~(cmd : string list) () : result =
+  let r = spawn ~grace ~spool_dir ~ok_codes ~env ~name ~timeout ~cmd () in
+  let rec loop () =
+    let now = Unix.gettimeofday () in
+    match poll ~now r with
+    | Some res -> res
+    | None ->
+      (try Unix.sleepf 0.01 with Unix.Unix_error (Unix.EINTR, _, _) -> ());
+      loop ()
+  in
+  loop ()

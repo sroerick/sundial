@@ -65,11 +65,16 @@
  (name obs_db)
  (modules obs_db)
  (libraries wire spec heartbeat sched pg_wire yojson unix))
+(library
+ (name server)
+ (modules server)
+ (libraries obs_config obs_db wire pg_wire eio eio.unix eio_main
+   httpun httpun-eio gluten-eio bigstringaf yojson unix))
 
 (executable
  (name pp_cron)
  (modules pp_cron)
- (libraries spec daemon unix))
+ (libraries spec daemon server obs_config obs_db pg_wire unix))
 
 (test
  (name test_spec)
@@ -91,6 +96,12 @@
  (name test_obs_db)
  (modules test_obs_db)
  (libraries obs_db wire spec heartbeat sched yojson unix alcotest eio_main))
+
+(test
+ (name test_obs_server)
+ (modules test_obs_server)
+ (libraries server obs_config obs_db wire pg_wire heartbeat yojson unix
+   alcotest eio_main))
 
 ; card a88d99 asks for the daemon-side binary to be named pp-cron.exe.
 (rule

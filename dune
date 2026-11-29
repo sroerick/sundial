@@ -61,6 +61,11 @@
  (modules obs_config)
  (libraries unix digestif.ocaml eqaf))
 
+(library
+ (name obs_db)
+ (modules obs_db)
+ (libraries wire spec heartbeat sched pg_wire yojson unix))
+
 (executable
  (name pp_cron)
  (modules pp_cron)

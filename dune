@@ -87,6 +87,11 @@
  (modules test_obs_config)
  (libraries obs_config alcotest))
 
+(test
+ (name test_obs_db)
+ (modules test_obs_db)
+ (libraries obs_db wire spec heartbeat sched yojson unix alcotest eio_main))
+
 ; card a88d99 asks for the daemon-side binary to be named pp-cron.exe.
 (rule
  (targets pp-cron.exe)

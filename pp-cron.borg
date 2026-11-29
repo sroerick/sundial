@@ -371,7 +371,7 @@
 
  (section ingest
   (doc "The central record: its own table, its own endpoints, write-only")
-  (status planned)
+   (status implemented)
   (details
    (doc (|
         OPERATOR DECISION (2026-11-24), SUPERSEDING THE ONE BELOW: the
@@ -391,17 +391,13 @@
 
         Identity: observability accepts per-box tokens (its README,
         "Tokens"); a box token writes only its own box and a mismatch is
-        refused whole before any write. A box must be given its own
-        token, never the shared factory token. SPEC GAP, for the owner
-        of this book: observability refuses a mismatch with 403, while
-        subsection identity and acceptance A10 below say 400. Either
-        amend those to 403 or have the central return 400; until then
-        A10 is not met as written.
+        refused whole with 403 before any write. A box must be given its
+        own token, never the shared factory token.
 
-        Still missing before ingest can move: a runs/jobs/heartbeat
-        surface in observability. The fate of tuna's 0018 tables and
-        endpoints is a tuna owner decision. Cross-project map:
-        docs/fleet.md (interim; to be rewritten into ocotillo).
+        The runs/jobs/heartbeat surface now ships in observability as
+        `pp-cron serve` (sundial/server.ml); the fate of tuna's 0018
+        tables and endpoints remains a tuna owner decision. Cross-project
+        map: docs/fleet.md (interim; to be rewritten into ocotillo).
 
         Previous decision, kept for provenance:
 
@@ -517,7 +513,7 @@
 
   (subsection surface
    (doc "Four write endpoints and a read surface; no dispatch")
-   (status planned)
+   (status implemented)
    (details
     (doc (|
          POST /api/cron/runs        batch ingest, idempotent upsert
@@ -545,7 +541,7 @@
          Each box is minted an identity the way marin was minted: a name, a
          bearer token, no garden. Ingest authenticates on the bearer and
          sets caller from it; box in the payload must equal the caller's
-         identity name or the batch is refused whole (400, no partial row
+         identity name or the batch is refused whole (403, no partial row
          write). So gregor's token cannot write wyo rows, and a compromised
          box can forge rows about itself and nothing else.
 
@@ -645,8 +641,13 @@
      (runs/, outbox/, spool/, status.json, heartbeat.json, last-fired.sexp,
      running.sexp, pid), using non-blocking Exec.spawn/poll/request_kill,
      Sched's min-heap/replay, Policies' overlap/catch-up/retry rules, SIGHUP
-     fail-closed reload, and crash finalization. SQLite (section store) and
-     the remote HTTP outbox shipper remain planned.|) *)
+     fail-closed reload, and crash finalization. SQLite (section store) remains
+     planned.|) *)
+  (* agent note (|2026-11-28 SERVE+SHIP+LOCAL RETENTION: `pp-cron serve` now
+     serves the observability routes from sundial/server.ml over obs_db.ml,
+     applying observability/schema.sql at install; `pp-cron ship` drains the
+     outbox to the central with the shared Wire codec; and `pp-cron run`
+     prunes old local runs/ files while never touching outbox/ (gate A9).|) *)
   (smoke "pp-cron check sundial/jobs accepts the declared factory-monitor and backup-agent-memory jobs")
   (smoke "backup-conversations.sh drops an archive tar -tzf will not list and keeps a listed one at mode 0600 (saguaro/ops/test-backup.sh)")
   (smoke "factory-monitor labels log mentions, never executed checks (saguaro/ops/test-monitor.py)"))
@@ -733,7 +734,7 @@
         table shrinks and the outbox is untouched.
 
         A10 confinement: gregor's token posting box=wyo is refused whole
-        (400), and no partial rows land.
+        (403), and no partial rows land.
 
         A11 false-missing: a daily job with heartbeat 26h and one late
         fire does not produce a missing verdict; the synthetic row appears

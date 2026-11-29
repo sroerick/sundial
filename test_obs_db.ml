@@ -283,6 +283,39 @@ let rollup_then_purge () =
   | [ s ] -> check_opt_float "boundary heartbeat retained" (Some cutoff) s.last_beat
   | other -> Alcotest.failf "expected one summary, got %d" (List.length other)
 
+(* Two consecutive rollups must not fold the same rows twice. *)
+let rollup_twice () =
+  let b = Obs_db.make_memory_backend () in
+  let now = 9_999_600. in
+  let box = "twice" in
+  ignore
+    (b.upsert_cron_runs box
+       [ make_run ~run_id:"old-ok" ~job:"j" ~occurrence:(now -. 172_800.) ();
+         make_run ~run_id:"old-bad" ~job:"j" ~occurrence:(now -. 172_700.)
+           ~verdict:`Failed ();
+         make_run ~run_id:"fresh" ~job:"j" ~occurrence:(now -. 60.) () ]);
+  b.insert_cron_heartbeat (make_beat ~box ~ts:(now -. 172_000.) ());
+  let rollup () =
+    b.rollup_and_purge ~now ~run_retention_days:1 ~heartbeat_retention_days:1 ()
+  in
+  let first = rollup () in
+  let second = rollup () in
+  check_int "first fold covers the expired runs" 2 first.folded_runs;
+  check_int "first fold deletes them" 2 first.deleted_runs;
+  check_int "first purge removes the old heartbeat" 1 first.deleted_heartbeats;
+  check_int "second fold has nothing to add" 0 second.folded_runs;
+  check_int "second purge deletes nothing" 0 second.deleted_runs;
+  check_int "second heartbeat purge deletes nothing" 0
+    second.deleted_heartbeats;
+  let rollups = b.list_cron_rollups ~box () in
+  let sum f =
+    List.fold_left (fun n (r : Obs_db.rollup) -> n + f r) 0 rollups
+  in
+  check_int "rollup fired unchanged" 2 (sum (fun r -> r.fired));
+  check_int "rollup ok unchanged" 1 (sum (fun r -> r.ok));
+  check_int "rollup failed unchanged" 1 (sum (fun r -> r.failed));
+  check_int "rollup missing unchanged" 0 (sum (fun r -> r.missing))
+
 (* ------------------------------------------------------------------ *)
 (* Optional live PostgreSQL pass                                       *)
 (* ------------------------------------------------------------------ *)
@@ -369,7 +402,25 @@ let live_pg () =
       check_int "live rollup fired" 3 (sum (fun r -> r.fired));
       check_int "live rollup ok" 1 (sum (fun r -> r.ok));
       check_int "live rollup failed" 2 (sum (fun r -> r.failed));
-      check_int "live rollup missing" 1 (sum (fun r -> r.missing));
+        check_int "live rollup missing" 1 (sum (fun r -> r.missing));
+        (* A second maintenance pass folds and deletes nothing. *)
+        let second =
+          b.rollup_and_purge ~now:9_999_600. ~run_retention_days:1
+            ~heartbeat_retention_days:1 ()
+        in
+        check_int "live second fold folds nothing" 0 second.folded_runs;
+        check_int "live second fold deletes nothing" 0 second.deleted_runs;
+        let rollups = b.list_cron_rollups ~box () in
+        let sum f =
+          List.fold_left (fun n (r : Obs_db.rollup) -> n + f r) 0 rollups
+        in
+        check_int "live rollup fired after second pass" 3
+          (sum (fun r -> r.fired));
+        check_int "live rollup ok after second pass" 1 (sum (fun r -> r.ok));
+        check_int "live rollup failed after second pass" 2
+          (sum (fun r -> r.failed));
+        check_int "live rollup missing after second pass" 1
+          (sum (fun r -> r.missing));
       (match b.cron_summary ~box ~now:9_999_600. () with
        | [ s ] -> check_opt_float "live boundary heartbeat retained"
                     (Some 9_913_200.) s.last_beat
@@ -425,5 +476,7 @@ let () =
         Alcotest.test_case "summary shape" `Quick summary_shape;
         Alcotest.test_case "summary several jobs" `Quick summary_several_jobs ];
       "absence", [ Alcotest.test_case "live windows only" `Quick sweep_live_only ];
-      "retention", [ Alcotest.test_case "rollup then purge" `Quick rollup_then_purge ];
+      "retention",
+      [ Alcotest.test_case "rollup then purge" `Quick rollup_then_purge;
+        Alcotest.test_case "rollup twice" `Quick rollup_twice ];
       "postgres", [ Alcotest.test_case "live pass (opt-in)" `Quick live_pg ] ]

@@ -866,48 +866,56 @@ let make_pg_backend pool =
         let heartbeat_cutoff =
           now -. (float_of_int heartbeat_retention_days *. 86400.)
         in
-        with_tx (fun conn ->
-          let count_rows, _ =
-            Pg_wire.query conn
-              "SELECT count(*)::text FROM cron_runs \
-               WHERE occurrence < to_timestamp($1::text::double precision)"
-              [ Some (float_param run_cutoff) ]
-          in
-          let folded_runs =
-            match count_rows with
-            | [] -> 0
-            | row :: _ -> int_of_string (pg_required row 0)
-          in
-          ignore
-            (Pg_wire.query conn
-               "INSERT INTO cron_rollups (box, job, day, fired, ok, failed, missing) \
-                SELECT box, job, (occurrence AT TIME ZONE 'UTC')::date, \
-                       count(*) FILTER (WHERE verdict <> 'missing'), \
-                       count(*) FILTER (WHERE verdict = 'ok'), \
-                       count(*) FILTER (WHERE verdict IN ('failed', 'timeout')), \
-                       count(*) FILTER (WHERE verdict = 'missing') \
-                FROM cron_runs \
-                WHERE occurrence < to_timestamp($1::text::double precision) \
-                GROUP BY box, job, (occurrence AT TIME ZONE 'UTC')::date \
-                ON CONFLICT (box, job, day) DO UPDATE SET \
-                  fired = cron_rollups.fired + EXCLUDED.fired, \
-                  ok = cron_rollups.ok + EXCLUDED.ok, \
-                  failed = cron_rollups.failed + EXCLUDED.failed, \
-                  missing = cron_rollups.missing + EXCLUDED.missing"
-               [ Some (float_param run_cutoff) ]);
-          let _, deleted_runs =
-            Pg_wire.query conn
-              "DELETE FROM cron_runs \
-               WHERE occurrence < to_timestamp($1::text::double precision)"
-              [ Some (float_param run_cutoff) ]
-          in
-          let _, deleted_heartbeats =
-            Pg_wire.query conn
-              "DELETE FROM cron_heartbeats \
-               WHERE ts < to_timestamp($1::text::double precision)"
-              [ Some (float_param heartbeat_cutoff) ]
-          in
-          { folded_runs; deleted_runs; deleted_heartbeats }));
+          with_tx (fun conn ->
+            (* One fold at a time. The daily loop starts at process start and
+               the admin route calls the same backend, so two invocations can
+               overlap; the advisory transaction lock makes them serial. *)
+            ignore
+              (Pg_wire.query conn
+                 "SELECT pg_advisory_xact_lock(hashtext('sundial_obs_rollup')::bigint)"
+                 []);
+            (* Fold exactly the rows this statement deletes: the fold is
+               idempotent with respect to the cutoff, so a row is counted
+               once however often maintenance runs. *)
+            let fold_rows, _ =
+              Pg_wire.query conn
+                "WITH expired AS ( \
+                 DELETE FROM cron_runs \
+                 WHERE occurrence < to_timestamp($1::text::double precision) \
+                 RETURNING box, job, occurrence, verdict \
+                 ), folded AS ( \
+                 INSERT INTO cron_rollups (box, job, day, fired, ok, failed, missing) \
+                 SELECT box, job, (occurrence AT TIME ZONE 'UTC')::date, \
+                        count(*) FILTER (WHERE verdict <> 'missing'), \
+                        count(*) FILTER (WHERE verdict = 'ok'), \
+                        count(*) FILTER (WHERE verdict IN ('failed', 'timeout')), \
+                        count(*) FILTER (WHERE verdict = 'missing') \
+                 FROM expired \
+                 GROUP BY box, job, (occurrence AT TIME ZONE 'UTC')::date \
+                 ON CONFLICT (box, job, day) DO UPDATE SET \
+                   fired = cron_rollups.fired + EXCLUDED.fired, \
+                   ok = cron_rollups.ok + EXCLUDED.ok, \
+                   failed = cron_rollups.failed + EXCLUDED.failed, \
+                   missing = cron_rollups.missing + EXCLUDED.missing \
+                 RETURNING 1 \
+                 ) \
+                 SELECT (SELECT count(*) FROM expired)::text, \
+                        (SELECT count(*) FROM folded)::text"
+                [ Some (float_param run_cutoff) ]
+            in
+            let folded_runs, deleted_runs =
+              match fold_rows with
+              | [ row ] ->
+                (int_of_string (pg_required row 0), int_of_string (pg_required row 1))
+              | _ -> (0, 0)
+            in
+            let _, deleted_heartbeats =
+              Pg_wire.query conn
+                "DELETE FROM cron_heartbeats \
+                 WHERE ts < to_timestamp($1::text::double precision)"
+                [ Some (float_param heartbeat_cutoff) ]
+            in
+            { folded_runs; deleted_runs; deleted_heartbeats }));
   }
 
 (* ------------------------------------------------------------------ *)

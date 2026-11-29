@@ -474,12 +474,11 @@ let pg_list_cron_runs conn ?box ?job ?since ?verdict ?limit () =
     | [] -> ""
     | cs -> " WHERE " ^ String.concat " AND " cs
   in
-  let limit_sql =
-    match limit with
-    | None -> ""
-    | Some l ->
-      Printf.sprintf " LIMIT %s::int" (param (Some (string_of_int (clamp_limit l))))
-  in
+    (* An omitted or empty limit reads the default window, never the whole table. *)
+    let limit = match limit with None -> default_limit | Some l -> clamp_limit l in
+    let limit_sql =
+      Printf.sprintf " LIMIT %s::int" (param (Some (string_of_int limit)))
+    in
   let sql =
     Printf.sprintf "SELECT %s FROM cron_runs%s ORDER BY occurrence DESC, run_id%s"
       run_columns where limit_sql
@@ -924,15 +923,13 @@ let make_memory_backend ?(clock = Unix.gettimeofday) () =
           if c <> 0 then c else String.compare a.run_id b.run_id)
         selected
     in
-    match limit with
-    | None -> sorted
-    | Some l ->
-      let rec take k = function
-        | _ when k = 0 -> []
-        | [] -> []
-        | x :: rest -> x :: take (k - 1) rest
-      in
-      take (clamp_limit l) sorted
+    let limit = match limit with None -> default_limit | Some l -> clamp_limit l in
+    let rec take k = function
+      | _ when k = 0 -> []
+      | [] -> []
+      | x :: rest -> x :: take (k - 1) rest
+    in
+    take limit sorted
   in
   let list_jobs ?box () =
     List.filter

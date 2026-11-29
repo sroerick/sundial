@@ -392,8 +392,9 @@ let empty_bearer_never_matches_an_empty_digest () =
 (* Read routes and their confinement                                   *)
 (* ------------------------------------------------------------------ *)
 
-let make_run ?(run_id = "r1") ?(job = "nightly") ?(verdict = `Ok) () : Wire.cron_run =
-  { Wire.run_id; job; occurrence = base; started = base; finished = None;
+let make_run ?(run_id = "r1") ?(job = "nightly") ?(occurrence = base)
+    ?(verdict = `Ok) () : Wire.cron_run =
+  { Wire.run_id; job; occurrence; started = occurrence; finished = None;
     exit_code = Some 0; signal = None; verdict; failure_class = None;
     attempt = 1; log_tail = ""; log_bytes = None; evidence = "" }
 
@@ -508,6 +509,35 @@ let read_filters () =
       check_status 400 response;
       let response = get "/api/cron/runs?limit=0" in
       check_status 400 response)
+
+let read_limit_bounds () =
+  let backend = Obs_db.make_memory_backend () in
+  let total = Obs_db.max_limit + 200 in
+  ignore
+    (backend.Obs_db.upsert_cron_runs "b"
+       (List.init total (fun i ->
+            make_run ~run_id:(Printf.sprintf "r%05d" i)
+              ~occurrence:(base +. float_of_int i) ())));
+  with_server backend (fun env ~sw ~port ->
+      let count path =
+        let response =
+          raw_request ~env ~sw ~port ~meth:"GET" ~path
+            ~headers:(auth_headers "unit-test-token") ()
+        in
+        check_status 200 response;
+        List.length (to_list (member "runs" (json response)))
+      in
+      Alcotest.(check int)
+        "omitted limit reads the default window" Obs_db.default_limit
+        (count "/api/cron/runs");
+      Alcotest.(check int)
+        "empty limit reads the default window" Obs_db.default_limit
+        (count "/api/cron/runs?limit=");
+      Alcotest.(check int) "explicit limit is honoured" 250
+        (count "/api/cron/runs?limit=250");
+      Alcotest.(check int) "explicit limit clamps to max_limit"
+        Obs_db.max_limit
+        (count "/api/cron/runs?limit=10000"))
 
 let read_requires_auth () =
   with_server (Obs_db.make_memory_backend ()) (fun env ~sw ~port ->
@@ -731,7 +761,8 @@ let () =
       ( "reads",
         [ Alcotest.test_case "confinement" `Quick read_confinement;
           Alcotest.test_case "filters" `Quick read_filters;
-          Alcotest.test_case "requires auth" `Quick read_requires_auth ] );
+          Alcotest.test_case "requires auth" `Quick read_requires_auth;
+          Alcotest.test_case "limit bounds" `Quick read_limit_bounds ] );
       ("maintenance", [ Alcotest.test_case "admin only" `Quick maintenance_admin_only ]);
       ( "framing",
         [ Alcotest.test_case "validation" `Quick validation_matrix;

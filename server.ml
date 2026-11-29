@@ -427,14 +427,15 @@ let read_cron_runs t reqd principal query =
   in
   let limit =
     match List.assoc_opt "limit" query with
-    | None -> None
+    | None -> Obs_db.default_limit
+    | Some value when String.trim value = "" -> Obs_db.default_limit
     | Some value -> (
-      match int_of_string_opt value with
-      | Some limit when limit > 0 -> Some limit
-      | _ -> raise (Bad_request "limit must be a positive integer"))
+        match int_of_string_opt (String.trim value) with
+        | Some limit when limit > 0 -> Obs_db.clamp_limit limit
+        | _ -> raise (Bad_request "limit must be a positive integer"))
   in
   let rows =
-    t.backend.Obs_db.list_cron_runs ?box ?job ?since ?verdict ?limit ()
+    t.backend.Obs_db.list_cron_runs ?box ?job ?since ?verdict ~limit ()
   in
   send_json reqd 200
     (`Assoc

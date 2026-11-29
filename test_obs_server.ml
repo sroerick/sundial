@@ -294,6 +294,41 @@ let cron_writes () =
         0
         (List.length (backend.list_cron_runs ~verdict:`Missing ())))
 
+(* A box clock may run a little fast; a beat far ahead of the server clock
+   would pin liveness and suppress absence synthesis, so it is refused. Past
+   timestamps stay accepted for backfill. *)
+let heartbeat_skew () =
+  let backend = Obs_db.make_memory_backend () in
+  with_server backend (fun env ~sw ~port ->
+      let post ts =
+        let body =
+          Printf.sprintf
+            {|{"box":"gregor","ts":%.0f,"uptime_s":1,"jobs_loaded":1,"pending_outbox":0,"in_flight":0}|}
+            ts
+        in
+        raw_request ~env ~sw ~port ~meth:"POST" ~path:"/api/cron/heartbeat"
+          ~headers:(auth_headers "unit-test-token") ~body ()
+      in
+      let live () =
+        let response =
+          raw_request ~env ~sw ~port ~meth:"GET" ~path:"/api/cron/summary"
+            ~headers:(auth_headers "unit-test-token") ()
+        in
+        check_status 200 response;
+        match to_list (member "boxes" (json response)) with
+        | first :: _ -> to_bool (member "live" first)
+        | [] -> Alcotest.fail "expected a summary row"
+      in
+      check_status 200 (post (base -. 3600.));
+      Alcotest.(check bool) "an old beat is not alive" false (live ());
+      check_error 400 "ts is more than 300 seconds ahead of the server clock"
+        (post (base +. 301.));
+      Alcotest.(check bool) "a refused future beat stores nothing" false
+        (live ());
+      check_status 200 (post (base +. 120.));
+      Alcotest.(check bool) "a beat inside the skew bound is alive" true
+        (live ()))
+
 (* ------------------------------------------------------------------ *)
 (* Authentication and box confinement                                  *)
 (* ------------------------------------------------------------------ *)
@@ -753,7 +788,8 @@ let () =
       ( "ingest",
         [ Alcotest.test_case "logs counts and idempotency" `Quick logs_counts;
           Alcotest.test_case "sessions counts" `Quick sessions_counts;
-          Alcotest.test_case "cron writes" `Quick cron_writes ] );
+          Alcotest.test_case "cron writes" `Quick cron_writes;
+          Alcotest.test_case "heartbeat skew" `Quick heartbeat_skew ] );
       ( "auth",
         [ Alcotest.test_case "bearer matrix" `Quick auth_matrix;
           Alcotest.test_case "box confinement" `Quick box_confinement;

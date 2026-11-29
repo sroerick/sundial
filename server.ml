@@ -378,7 +378,7 @@ let write_cron_jobs t ~clock reqd principal headers =
 
 let write_cron_heartbeat t ~clock reqd principal headers =
   let document = read_json t ~clock reqd headers in
-  let beat = Wire.parse_cron_heartbeat_request document in
+  let beat = Wire.parse_cron_heartbeat_request ~now:(t.now ()) document in
   require_box principal beat.Heartbeat.box;
   t.backend.Obs_db.insert_cron_heartbeat beat;
   send_json reqd 200

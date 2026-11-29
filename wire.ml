@@ -686,10 +686,20 @@ let encode_cron_heartbeat_request (b : Heartbeat.beat) =
       ("uptime_s", `Float b.uptime_s); ("jobs_loaded", `Int b.jobs_loaded);
       ("pending_outbox", `Int b.pending_outbox); ("in_flight", `Int b.in_flight) ]
 
-let parse_cron_heartbeat_request value =
+(* A box clock may run a little fast, but a beat far in the future would pin
+   liveness and suppress absence synthesis for that box, so it is refused.
+   Past timestamps stay accepted for backfill. *)
+let max_heartbeat_ahead = 300.
+
+let parse_cron_heartbeat_request ?now value =
   let pairs = object_of ~path:"request" value in
   let box = required_identifier ~path:"box" (member pairs "box") in
   let ts = timestamp_seconds ~path:"ts" (member pairs "ts") in
+  (match now with
+   | Some now when ts > now +. max_heartbeat_ahead ->
+     fail "ts is more than %.0f seconds ahead of the server clock"
+       max_heartbeat_ahead
+   | _ -> ());
   let uptime_s = float_of_json ~path:"uptime_s" (member pairs "uptime_s") in
   let jobs_loaded = int_of_json ~path:"jobs_loaded" (member pairs "jobs_loaded") in
   let pending_outbox =

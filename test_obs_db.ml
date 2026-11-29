@@ -151,6 +151,49 @@ let summary_shape () =
      | _ -> Alcotest.fail "expected one job summary")
   | other -> Alcotest.failf "expected one summary, got %d" (List.length other)
 
+(* Several jobs at once: the summary facets (latest run, last ok, absences)
+   are computed per job but must not depend on the order or number of jobs. *)
+let summary_several_jobs () =
+  let b = Obs_db.make_memory_backend () in
+  let box = "multi" in
+  ignore
+    (b.replace_cron_jobs box
+       [ make_job ~job:"recent-ok" (); make_job ~job:"failing" ();
+         make_job ~job:"no-run" () ]);
+  b.insert_cron_heartbeat (make_beat ~box ~ts:(base -. 30.) ());
+  ignore
+    (b.upsert_cron_runs box
+       [ make_run ~run_id:"ok-1" ~job:"recent-ok" ~occurrence:(base -. 120.) ();
+         make_run ~run_id:"ok-2" ~job:"recent-ok" ~occurrence:(base -. 900.)
+           ~verdict:`Failed ();
+         make_run ~run_id:"bad-1" ~job:"failing" ~occurrence:(base -. 60.)
+           ~verdict:`Failed () ]);
+  match b.cron_summary ~box ~now:base () with
+  | [ s ] ->
+    check_strings "job snapshot order" [ "failing"; "no-run"; "recent-ok" ]
+      (List.map (fun (j : Obs_db.job_summary) -> j.job) s.jobs);
+    let find job =
+      match List.find_opt (fun (j : Obs_db.job_summary) -> j.job = job) s.jobs with
+      | Some j -> j
+      | None -> Alcotest.failf "missing job summary %s" job
+    in
+    let recent = find "recent-ok" in
+    check_float "last run is the newest occurrence" (base -. 120.)
+      (Option.get recent.last_run).Obs_db.occurrence;
+    check_opt_float "last ok is the newest ok run" (Some (base -. 120.))
+      recent.last_ok;
+    check_int "recent ok has no absences" 0 recent.missing;
+    let failing = find "failing" in
+    check_string "failing last run verdict" "failed"
+      (Obs_db.verdict_to_string (Option.get failing.last_run).verdict);
+    check_opt_float "a failing job has no ok run" None failing.last_ok;
+    check_int "failing job has no absences" 0 failing.missing;
+    let none = find "no-run" in
+    check_bool "job without runs has no last run" true (none.last_run = None);
+    check_opt_float "job without runs has no last ok" None none.last_ok;
+    check_int "job without runs has no absences" 0 none.missing
+  | other -> Alcotest.failf "expected one summary, got %d" (List.length other)
+
 (* ------------------------------------------------------------------ *)
 (* Absence synthesis: only inside live heartbeat windows               *)
 (* ------------------------------------------------------------------ *)
@@ -330,7 +373,47 @@ let live_pg () =
       (match b.cron_summary ~box ~now:9_999_600. () with
        | [ s ] -> check_opt_float "live boundary heartbeat retained"
                     (Some 9_913_200.) s.last_beat
-       | other -> Alcotest.failf "live: expected one summary, got %d" (List.length other))
+        | other -> Alcotest.failf "live: expected one summary, got %d" (List.length other));
+        (* Several jobs at once: the summary facets are set-based. *)
+        ignore
+          (b.replace_cron_jobs box
+             [ make_job ~job:"recent-ok" (); make_job ~job:"failing" ();
+               make_job ~job:"no-run" () ]);
+        ignore
+          (b.upsert_cron_runs box
+             [ make_run ~run_id:"multi-ok" ~job:"recent-ok"
+                 ~occurrence:(base -. 120.) ();
+               make_run ~run_id:"multi-newer-failed" ~job:"recent-ok"
+                 ~occurrence:(base -. 60.) ~verdict:`Failed ();
+               make_run ~run_id:"multi-bad" ~job:"failing"
+                 ~occurrence:(base -. 90.) ~verdict:`Failed () ]);
+        (match b.cron_summary ~box ~now:base () with
+         | [ s ] ->
+           check_strings "live summary job order"
+             [ "failing"; "no-run"; "recent-ok" ]
+             (List.map (fun (j : Obs_db.job_summary) -> j.job) s.jobs);
+           let find job =
+             match
+               List.find_opt (fun (j : Obs_db.job_summary) -> j.job = job) s.jobs
+             with
+             | Some j -> j
+             | None -> Alcotest.failf "live: missing job summary %s" job
+           in
+           let recent = find "recent-ok" in
+           check_float "live summary latest run" (base -. 60.)
+             (Option.get recent.last_run).Obs_db.occurrence;
+           check_opt_float "live summary last ok" (Some (base -. 120.))
+             recent.last_ok;
+           check_int "live summary absences" 0 recent.missing;
+           let failing = find "failing" in
+           check_string "live summary failing verdict" "failed"
+             (Obs_db.verdict_to_string (Option.get failing.last_run).verdict);
+           check_opt_float "live summary failing has no ok" None failing.last_ok;
+           let none = find "no-run" in
+           check_bool "live summary job without runs" true (none.last_run = None)
+         | other ->
+           Alcotest.failf "live: expected one summary, got %d"
+             (List.length other))
 
 (* ------------------------------------------------------------------ *)
 
@@ -339,7 +422,8 @@ let () =
     [ "upsert", [ Alcotest.test_case "idempotent upsert" `Quick idempotent_upsert ];
       "reads",
       [ Alcotest.test_case "per-box confinement" `Quick per_box_confinement;
-        Alcotest.test_case "summary shape" `Quick summary_shape ];
+        Alcotest.test_case "summary shape" `Quick summary_shape;
+        Alcotest.test_case "summary several jobs" `Quick summary_several_jobs ];
       "absence", [ Alcotest.test_case "live windows only" `Quick sweep_live_only ];
       "retention", [ Alcotest.test_case "rollup then purge" `Quick rollup_then_purge ];
       "postgres", [ Alcotest.test_case "live pass (opt-in)" `Quick live_pg ] ]

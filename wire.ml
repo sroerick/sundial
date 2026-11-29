@@ -15,6 +15,7 @@ let max_sessions = 100
 let max_events_per_session = 500
 let max_session_events = 1000
 let max_cron_runs_per_batch = 500
+let max_cron_jobs_per_batch = 500
 
 (* ------------------------------------------------------------------ *)
 (* Strict JSON                                                         *)
@@ -622,6 +623,8 @@ let parse_cron_jobs_request value =
   let pairs = object_of ~path:"request" value in
   let box = required_identifier ~path:"box" (member pairs "box") in
   let rows = array_of ~path:"jobs" (member pairs "jobs") in
+  if List.length rows > max_cron_jobs_per_batch then
+    fail "jobs exceeds the %d item limit" max_cron_jobs_per_batch;
   let jobs =
     List.mapi (fun i row -> parse_cron_job ~path:(Printf.sprintf "jobs[%d]" i) row) rows
   in

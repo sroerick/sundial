@@ -519,34 +519,63 @@ let pg_last_beat conn ?box () =
        pg_int row 4))
     rows
 
-let pg_latest_run conn box job =
+(* The summary facets are set-based: one query per facet covers every job at
+   once, so a box with N jobs costs a constant number of round trips. *)
+let pg_run_facet_where ?box ?(extra = "") () =
+  match (box, extra) with
+  | None, "" -> ([], "")
+  | None, extra -> ([], " WHERE " ^ extra)
+  | Some b, "" -> ([ Some b ], " WHERE box = $1::text")
+  | Some b, extra -> ([ Some b ], " WHERE box = $1::text AND " ^ extra)
+
+let pg_latest_runs conn ?box () =
+  let params, where = pg_run_facet_where ?box () in
   let rows, _ =
     Pg_wire.query conn
       (Printf.sprintf
-         "SELECT %s FROM cron_runs WHERE box = $1::text AND job = $2::text \
-          ORDER BY occurrence DESC, run_id LIMIT 1"
-         run_columns)
-      [ Some box; Some job ]
+         "SELECT DISTINCT ON (box, job) %s FROM cron_runs%s \
+          ORDER BY box, job, occurrence DESC, run_id"
+         run_columns where)
+      params
   in
-  match rows with [] -> None | row :: _ -> Some (run_row_of_pg row)
+  List.map
+    (fun row -> ((pg_required row 0, pg_required row 2), run_row_of_pg row))
+    rows
 
-let pg_last_ok conn box job =
+let pg_last_oks conn ?box () =
+  let params, where = pg_run_facet_where ?box ~extra:"verdict = 'ok'" () in
   let rows, _ =
     Pg_wire.query conn
-      "SELECT extract(epoch from max(occurrence))::text FROM cron_runs \
-       WHERE box = $1::text AND job = $2::text AND verdict = 'ok'"
-      [ Some box; Some job ]
+      (Printf.sprintf
+         "SELECT box, job, extract(epoch from max(occurrence))::text \
+          FROM cron_runs%s GROUP BY box, job"
+         where)
+      params
   in
-  match rows with [] -> None | row :: _ -> pg_float row 0
+  List.map
+    (fun row -> ((pg_required row 0, pg_required row 1), pg_float_required row 2))
+    rows
 
-let pg_missing_count conn box job =
+let pg_missing_counts conn ?box () =
+  let params, where =
+    pg_run_facet_where ?box ~extra:"verdict = 'missing'" ()
+  in
   let rows, _ =
     Pg_wire.query conn
-      "SELECT count(*)::text FROM cron_runs \
-       WHERE box = $1::text AND job = $2::text AND verdict = 'missing'"
-      [ Some box; Some job ]
+      (Printf.sprintf
+         "SELECT box, job, count(*)::text FROM cron_runs%s GROUP BY box, job"
+         where)
+      params
   in
-  match rows with [] -> 0 | row :: _ -> int_of_string (pg_required row 0)
+  List.map
+    (fun row ->
+      ((pg_required row 0, pg_required row 1), int_of_string (pg_required row 2)))
+    rows
+
+let index_facet pairs =
+  let table = Hashtbl.create (max 8 (List.length pairs)) in
+  List.iter (fun (key, value) -> Hashtbl.replace table key value) pairs;
+  table
 
 let make_pg_backend pool =
   let with_conn f = Pg_wire.with_conn pool f in
@@ -719,6 +748,9 @@ let make_pg_backend pool =
         with_conn (fun conn ->
           let jobs = pg_list_cron_jobs conn ?box () in
           let beats = pg_last_beat conn ?box () in
+            let latest = index_facet (pg_latest_runs conn ?box ()) in
+            let last_oks = index_facet (pg_last_oks conn ?box ()) in
+            let missings = index_facet (pg_missing_counts conn ?box ()) in
           let boxes = ref [] in
           let note b = if not (List.mem b !boxes) then boxes := b :: !boxes in
           List.iter (fun (j : job_row) -> note j.box) jobs;
@@ -740,9 +772,12 @@ let make_pg_backend pool =
                       { job = j.job; schedule = j.schedule; tz = j.tz;
                         heartbeat_s = j.heartbeat_s; timeout_s = j.timeout_s;
                         tags = j.tags;
-                        last_run = pg_latest_run conn box j.job;
-                        last_ok = pg_last_ok conn box j.job;
-                        missing = pg_missing_count conn box j.job })
+                        last_run = Hashtbl.find_opt latest (box, j.job);
+                        last_ok = Hashtbl.find_opt last_oks (box, j.job);
+                        missing =
+                          Option.value
+                            (Hashtbl.find_opt missings (box, j.job))
+                            ~default:0 })
                     box_jobs })
             boxes));
     sweep_missing =

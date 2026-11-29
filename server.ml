@@ -587,6 +587,10 @@ let serve t ~clock ~sw socket =
             (error_body "internal server error"))
   in
   let on_error (_ : exn) = () in
+  (* A persistent accept failure (EMFILE, EADDRNOTAVAIL, a transient Eio.Net
+     error) must not spin a core: log each distinct message once and back off
+     briefly before retrying. Cancellation always propagates. *)
+  let last_accept_error = ref None in
   while true do
     try
       Eio.Net.accept_fork socket ~sw ~on_error
@@ -600,7 +604,13 @@ let serve t ~clock ~sw socket =
                connection_handler client_addr client_sock))
     with
     | Eio.Cancel.Cancelled _ as exn -> raise exn
-    | _ -> ()
+    | exn ->
+      let message = Printexc.to_string exn in
+      if !last_accept_error <> Some message then begin
+        last_accept_error := Some message;
+        Printf.eprintf "pp-cron serve: accept failed: %s\n%!" message
+      end;
+      Eio.Time.sleep clock 0.1
   done
 
 (* ------------------------------------------------------------------ *)

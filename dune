@@ -52,9 +52,14 @@
  (libraries eio tls tls-eio ca-certs-nss uri mirage-crypto-rng.unix))
 
 (library
+ (name shipper)
+ (modules shipper)
+ (libraries outbox spec wire heartbeat http_client yojson eio eio.unix eio_main unix))
+
+(library
  (name daemon)
  (modules daemon)
- (libraries spec policies envfile sched exec heartbeat unix))
+ (libraries spec policies envfile sched exec heartbeat wire yojson outbox unix))
 
 (library
  (name obs_config)
@@ -74,7 +79,7 @@
 (executable
  (name pp_cron)
  (modules pp_cron)
- (libraries spec daemon server obs_config obs_db pg_wire unix))
+ (libraries spec daemon shipper server obs_config obs_db pg_wire unix))
 
 (test
  (name test_spec)
@@ -102,6 +107,12 @@
  (modules test_obs_server)
  (libraries server obs_config obs_db wire pg_wire heartbeat yojson unix
    alcotest eio_main))
+
+(test
+ (name test_obs_ship)
+ (modules test_obs_ship)
+ (libraries shipper daemon spec outbox wire heartbeat yojson eio eio.unix eio_main
+   httpun httpun-eio gluten-eio alcotest unix))
 
 ; card a88d99 asks for the daemon-side binary to be named pp-cron.exe.
 (rule

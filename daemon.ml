@@ -10,6 +10,9 @@ type config = {
   box : string;
   fire_now : string list;
   max_ticks : int option;
+  central : string option;          (* set -> supervise `pp-cron ship` *)
+  token_file : string option;
+  retention_days : int;             (* local runs/ retention, default 30 *)
 }
 
 type loaded_job = {
@@ -31,6 +34,8 @@ type retry_entry = {
   attempt : int;
 }
 
+type ship_child = { pid : int; started : float }
+
 type state = {
   cfg : config;
   started_at : float;
@@ -45,6 +50,9 @@ type state = {
   queued : (string, float) Hashtbl.t;
   mutable retries : retry_entry list;
   mutable dirty : bool;
+  mutable ship : ship_child option;
+  mutable next_ship_spawn : float;
+  mutable last_prune : float;
 }
 
 let log_msg msg =
@@ -75,6 +83,7 @@ let last_fired_path state_dir = Filename.concat state_dir "last-fired.sexp"
 let running_path state_dir = Filename.concat state_dir "running.sexp"
 let heartbeat_path state_dir = Filename.concat state_dir "heartbeat.json"
 let status_path state_dir = Filename.concat state_dir "status.json"
+let jobs_snapshot_path state_dir = Filename.concat state_dir "jobs-snapshot.json"
 
 (** Resolve the stable box identity from [--box] or [<state_dir>/box-id]. *)
 let resolve_box ~state_dir ~explicit =
@@ -101,6 +110,36 @@ let count_run_files dir =
       (fun acc name ->
          if Filename.check_suffix name Spec.record_suffix then acc + 1 else acc)
       0 arr
+
+(* The schedule snapshot central reasons over: written at start and after
+   every successful SIGHUP reload, never derived from observed runs. *)
+let jobs_snapshot_json ~box jobs =
+  let jobs = List.map (fun e -> Wire.cron_job_of_spec e.job) jobs in
+  Yojson.Safe.to_string (Wire.encode_cron_jobs_request { Wire.box; jobs })
+
+let write_jobs_snapshot ~state_dir ~box jobs =
+  write_atomic ~path:(jobs_snapshot_path state_dir)
+    (jobs_snapshot_json ~box jobs ^ "\n")
+
+(* Gate A9: prune only terminal copies in runs/; outbox/ is never touched,
+   unsent rows stay until the shipper removes them on a 2xx. *)
+let prune_local_runs ~state_dir ~now ~retention_days =
+  let dir = runs_dir state_dir in
+  let cutoff = now -. (float_of_int (max 0 retention_days) *. 86400.) in
+  match Sys.readdir dir with
+  | exception Sys_error _ -> 0
+  | names ->
+    Array.fold_left
+      (fun pruned name ->
+        if not (Filename.check_suffix name Spec.record_suffix) then pruned
+        else
+          let file = Filename.concat dir name in
+          match Unix.stat file with
+          | st when st.Unix.st_mtime < cutoff ->
+            (try Sys.remove file; pruned + 1 with Sys_error _ -> pruned)
+          | _ -> pruned
+          | exception Unix.Unix_error _ -> pruned)
+      0 names
 
 let load_job_table jobs_dir : (loaded_job list, string list) result =
   match Spec.check_dir jobs_dir with
@@ -462,7 +501,87 @@ let pop_due_heap ~now state =
   in
   loop ()
 
-(** Advance one scheduler step at wall time [now]. *)
+(* `pp-cron ship` is a child process: fork and exec immediately, so this
+   address space stays a single-threaded Unix daemon (handoff section 3.2). *)
+let executable_path name =
+  if String.contains name '/' then name
+  else
+    let path = Option.value (Sys.getenv_opt "PATH") ~default:"/usr/bin:/bin" in
+    match
+      List.find_map
+        (fun dir ->
+          let p = Filename.concat dir name in
+          if Sys.file_exists p then Some p else None)
+        (String.split_on_char ':' path)
+    with
+    | Some p -> p
+    | None -> name
+
+let self_executable () =
+  let exe = executable_path Sys.executable_name in
+  try Unix.realpath exe with Unix.Unix_error _ -> exe
+
+let describe_wait = function
+  | Unix.WEXITED n -> Printf.sprintf "exit %d" n
+  | Unix.WSIGNALED n -> Printf.sprintf "signal %d" n
+  | Unix.WSTOPPED n -> Printf.sprintf "stopped %d" n
+
+let ship_argv cfg =
+  let args = [ "ship"; "--state"; cfg.state_dir; "--box"; cfg.box ] in
+  let args =
+    match cfg.central with Some u -> args @ [ "--central"; u ] | None -> args
+  in
+  match cfg.token_file with
+  | Some f -> args @ [ "--token-file"; f ]
+  | None -> args
+
+let spawn_ship state =
+  match state.cfg.central with
+  | None -> ()
+  | Some _ -> (
+    match state.ship with
+    | Some _ -> ()
+    | None ->
+      let exe = self_executable () in
+      let argv = Array.of_list (exe :: ship_argv state.cfg) in
+      match Unix.fork () with
+      | 0 -> (try Unix.execv exe argv with _ -> Unix._exit 127)
+      | pid ->
+        state.ship <- Some { pid; started = Unix.gettimeofday () };
+        log_msg (Printf.sprintf "spawned shipper pid=%d" pid))
+
+let poll_ship ~now state =
+  match state.ship with
+  | None ->
+    if Option.is_some state.cfg.central && now >= state.next_ship_spawn then
+      spawn_ship state
+  | Some child -> (
+    match Unix.waitpid [ Unix.WNOHANG ] child.pid with
+    | 0, _ -> ()
+    | _, status ->
+      state.ship <- None;
+      state.next_ship_spawn <- now +. 5.;
+      log_msg (Printf.sprintf "shipper exited: %s" (describe_wait status)))
+
+let terminate_ship state =
+  match state.ship with
+  | None -> ()
+  | Some child ->
+    state.ship <- None;
+    (try Unix.kill child.pid Sys.sigterm with Unix.Unix_error _ -> ());
+    let deadline = Unix.gettimeofday () +. 5. in
+    let rec wait () =
+      match Unix.waitpid [ Unix.WNOHANG ] child.pid with
+      | 0, _ when Unix.gettimeofday () < deadline ->
+        (try Unix.sleepf 0.05 with Unix.Unix_error (Unix.EINTR, _, _) -> ());
+        wait ()
+      | 0, _ ->
+        (try Unix.kill child.pid Sys.sigkill with Unix.Unix_error _ -> ());
+        (try ignore (Unix.waitpid [] child.pid) with Unix.Unix_error _ -> ())
+      | _ -> ()
+    in
+    wait ()
+(* Advance one scheduler step at wall time [now]. *)
 let step ~(now : float) (state : state) =
   if Float.abs (now -. state.last_wall) > 5.0 then begin
     log_msg
@@ -475,6 +594,16 @@ let step ~(now : float) (state : state) =
   poll_children ~now state;
   fire_due_retries ~now state;
   pop_due_heap ~now state;
+  poll_ship ~now state;
+  if now -. state.last_prune >= 3600. then begin
+    let pruned =
+      prune_local_runs ~state_dir:state.cfg.state_dir ~now
+        ~retention_days:state.cfg.retention_days
+    in
+    state.last_prune <- now;
+    if pruned > 0 then
+      log_msg (Printf.sprintf "pruned %d old run record(s)" pruned)
+  end;
   if state.dirty || now -. state.last_beat >= Heartbeat.interval then
     write_status ~running_flag:true ~now state
 
@@ -491,10 +620,13 @@ let reload_jobs ~now state =
     state.jobs <- tbl;
     state.ordered_jobs <- ordered;
     schedule_jobs_into_heap ~include_catchup:false ~now state;
+    write_jobs_snapshot ~state_dir:state.cfg.state_dir ~box:state.cfg.box
+      state.ordered_jobs;
     state.dirty <- true;
     log_msg (Printf.sprintf "reloaded %d job(s)" (List.length ordered))
 
 let shutdown_children state =
+  terminate_ship state;
   let now = Unix.gettimeofday () in
   Hashtbl.iter
     (fun _ inf -> Exec.request_kill ~grace:5. ~by_policy:false ~now inf.running)
@@ -520,6 +652,24 @@ let sleep_until_next ~now state =
     Float.max 0.01 (Float.min 0.2 (!w -. now))
   in
   try Unix.sleepf next_wake with Unix.Unix_error (Unix.EINTR, _, _) -> ()
+
+let make_state ~cfg ~now ~jobs ~ordered ~last_fired =
+  { cfg;
+    started_at = now;
+    last_wall = now;
+    last_beat = 0.;
+    jobs;
+    ordered_jobs = ordered;
+    heap = Sched.create ~capacity:(max 16 (List.length ordered)) ();
+    next_fire = Hashtbl.create 17;
+    last_fired;
+    in_flight = Hashtbl.create 17;
+    queued = Hashtbl.create 17;
+    retries = [];
+    dirty = true;
+    ship = None;
+    next_ship_spawn = 0.;
+    last_prune = 0. }
 
 (** Run the single-instance scheduler loop until SIGTERM/SIGINT or [max_ticks]. *)
 let run_daemon (cfg : config) : int =
@@ -558,30 +708,21 @@ let run_daemon (cfg : config) : int =
           0
         | `Acquired lock ->
           let stop_flag = ref false and reload_flag = ref false in
-          Sys.set_signal Sys.sighup (Sys.Signal_handle (fun _ -> reload_flag := true));
-          Sys.set_signal Sys.sigterm (Sys.Signal_handle (fun _ -> stop_flag := true));
-          Sys.set_signal Sys.sigint (Sys.Signal_handle (fun _ -> stop_flag := true));
+          Sys.set_signal Sys.sighup
+            (Sys.Signal_handle (fun _ -> reload_flag := true));
+          Sys.set_signal Sys.sigterm
+            (Sys.Signal_handle (fun _ -> stop_flag := true));
+          Sys.set_signal Sys.sigint
+            (Sys.Signal_handle (fun _ -> stop_flag := true));
           Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
           let now = Unix.gettimeofday () in
           finalize_crashed_runs ~state_dir:cfg.state_dir ~now;
           let last_fired = load_last_fired (last_fired_path cfg.state_dir) in
-          let state =
-            { cfg;
-              started_at = now;
-              last_wall = now;
-              last_beat = 0.;
-              jobs;
-              ordered_jobs = ordered;
-              heap = Sched.create ~capacity:(max 16 (List.length ordered)) ();
-              next_fire = Hashtbl.create 17;
-              last_fired;
-              in_flight = Hashtbl.create 17;
-              queued = Hashtbl.create 17;
-              retries = [];
-              dirty = true }
-          in
+          let state = make_state ~cfg ~now ~jobs ~ordered ~last_fired in
           schedule_jobs_into_heap ~include_catchup:true ~now state;
           List.iter (fun name -> Sched.push state.heap (now, name)) cfg.fire_now;
+          write_jobs_snapshot ~state_dir:cfg.state_dir ~box:cfg.box
+            state.ordered_jobs;
           write_status ~running_flag:true ~now state;
           log_msg
             (Printf.sprintf "started box=%s pid=%d jobs=%d" cfg.box
@@ -604,7 +745,8 @@ let run_daemon (cfg : config) : int =
                 end;
                 step ~now:(Unix.gettimeofday ()) state;
                 incr ticks;
-                if keep_going () then sleep_until_next ~now:(Unix.gettimeofday ()) state
+                if keep_going () then
+                  sleep_until_next ~now:(Unix.gettimeofday ()) state
               done);
           0))
 
@@ -676,19 +818,26 @@ let status ~(state_dir : string) : int =
       Option.value (json_field "jobs_loaded" raw) ~default:"0"
     in
     let in_flight = Option.value (json_field "in_flight" raw) ~default:"0" in
-    let pending =
-      Option.value (json_field "pending_outbox" raw) ~default:"0"
-    in
+    let pending = Option.value (json_field "pending_outbox" raw) ~default:"0" in
     let uptime = Option.value (json_field "uptime_s" raw) ~default:"0" in
     let alive =
       running_s = "true"
       && (match pid with Some p -> pid_alive p | None -> false)
       && Heartbeat.liveness ~last_beat:ts ~now:(Unix.gettimeofday ()) = `Alive
     in
+    let shipper =
+      match Spec.read_file (Filename.concat state_dir "shipper-status.json") with
+      | Ok shipper_raw ->
+        Option.value (json_field "state" shipper_raw) ~default:"unknown"
+      | Error _ -> "none"
+    in
+    let dead_letter = count_run_files (Filename.concat state_dir "dead_letter") in
+    let pending_n = count_run_files (outbox_dir state_dir) in
+    let backpressure = Outbox.backpressured ~pending:pending_n () in
     Printf.printf
-      "state: %s\nbox: %s\npid: %s\nuptime_s: %s\njobs_loaded: %s\nin_flight: %s\npending_outbox: %s\nstatus_json: %s\n"
+      "state: %s\nbox: %s\npid: %s\nuptime_s: %s\njobs_loaded: %s\nin_flight: %s\npending_outbox: %s\nshipper: %s\ndead_letter: %d\nbackpressure: %b\nstatus_json: %s\n"
       (if alive then "alive" else "stopped")
       box
       (match pid with Some p -> string_of_int p | None -> "none")
-      uptime jobs_loaded in_flight pending spath;
+      uptime jobs_loaded in_flight pending shipper dead_letter backpressure spath;
     if alive then 0 else 1

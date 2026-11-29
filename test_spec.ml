@@ -342,7 +342,7 @@ let () =
   refused_err "cross-job dependencies are refused" dag "unknown key";
   let quiet c = Sys.command (c ^ " >/dev/null 2>&1") in
   check "there is no per-box web server" (quiet "./pp_cron.exe serve" = 2);
-  check "there is no command or dispatch surface" (quiet "./pp_cron.exe run" = 2);
+  check "there is no remote dispatch command" (quiet "./pp_cron.exe dispatch" = 2);
 
   (* --- law (policies): overlap, catch-up, retry and ok-codes --- *)
   check "overlap: a free slot dispatches" (Policies.overlap_action `Skip `Done = `Dispatch);
@@ -715,6 +715,129 @@ let () =
   check "heartbeat: the payload names the box and its counts"
     (has_sub (Heartbeat.payload beat) "\"box\":\"gregor\""
     && has_sub (Heartbeat.payload beat) "\"pending_outbox\":5");
+
+  (* --- law (daemon): non-blocking exec, crash recovery, run/status/SIGHUP --- *)
+  let killed_r =
+    Exec.spawn ~grace:0.2 ~spool_dir:spool ~timeout:10. ~name:"pkill"
+      ~cmd:[ "/bin/sh"; "-c"; "sleep 30" ] ()
+  in
+  check "exec.spawn returns immediately before child exits"
+    (Exec.poll ~now:(Unix.gettimeofday ()) killed_r = None);
+  Exec.request_kill ~grace:0.2 ~by_policy:true ~now:(Unix.gettimeofday ()) killed_r;
+  let rec wait_poll tries =
+    match Exec.poll ~now:(Unix.gettimeofday ()) killed_r with
+    | Some res -> Some res
+    | None when tries > 0 ->
+      Unix.sleepf 0.05;
+      wait_poll (tries - 1)
+    | None -> None
+  in
+  (match wait_poll 60 with
+   | Some res ->
+     check "exec.request_kill records overlap-kill verdict"
+       (res.Exec.verdict = Policies.killed_verdict)
+   | None -> check "exec.request_kill reaps child within deadline" false);
+
+  let crash_state = fresh "daemon-crash" in
+  mkdir_p (Filename.concat crash_state "runs");
+  mkdir_p (Filename.concat crash_state "outbox");
+  write_file (Filename.concat crash_state "running.sexp")
+    {|(running
+ (active (box "test-box") (run-id "01TESTCRASH000000000000000") (job "crashed") (occurrence 1700000000.000000) (started 1700000001.000000) (attempt 1))
+)
+|};
+  Daemon.finalize_crashed_runs ~state_dir:crash_state ~now:1_700_000_050.;
+  check "crash recovery writes verifiable run record"
+    (Spec.verify_store (Filename.concat crash_state "runs") = []);
+  check "crash recovery writes outbox copy"
+    (Sys.file_exists
+       (Filename.concat (Filename.concat crash_state "outbox")
+          "01TESTCRASH000000000000000.run"));
+  (match
+     Spec.read_record
+       (Filename.concat (Filename.concat crash_state "runs")
+          "01TESTCRASH000000000000000.run")
+   with
+   | Ok r ->
+     check "crash recovery marks verdict daemon-restart"
+       (r.Spec.verdict = `Failed "daemon-restart")
+   | Error _ -> check "crash recovery record readable" false);
+
+  let e2e_jobs = fresh "daemon-e2e-jobs" in
+  let e2e_state = fresh "daemon-e2e-state" in
+  write_file (Filename.concat e2e_jobs "quick.sexp")
+    {|(job "quick"
+  (schedule "*/20 * * * *")
+  (tz "UTC")
+  (cmd "/bin/sh" "-c" "echo sundial-e2e-ok")
+  (timeout 30)
+  (overlap skip)
+  (on-miss skip)
+  (heartbeat 3600))
+|};
+  let daemon_pid = Unix.fork () in
+  if daemon_pid = 0 then begin
+    let null = Unix.openfile "/dev/null" [ Unix.O_RDWR ] 0 in
+    Unix.dup2 null Unix.stdout;
+    Unix.dup2 null Unix.stderr;
+    Unix.close null;
+    Unix.execv "./pp_cron.exe"
+      [| "./pp_cron.exe"; "run"; "--jobs"; e2e_jobs; "--state"; e2e_state;
+         "--box"; "test-box"; "--fire-now"; "quick" |]
+  end;
+  let runs_dir = Filename.concat e2e_state "runs" in
+  let outbox_dir = Filename.concat e2e_state "outbox" in
+  let find_run_file dir =
+    try
+      Array.to_list (Sys.readdir dir)
+      |> List.find_opt (fun f -> Filename.check_suffix f Spec.record_suffix)
+    with Sys_error _ -> None
+  in
+  let rec wait_run tries =
+    match find_run_file runs_dir with
+    | Some f -> Some f
+    | None when tries > 0 ->
+      Unix.sleepf 0.05;
+      wait_run (tries - 1)
+    | None -> None
+  in
+  let run_file = wait_run 100 in
+  check "daemon run executes --fire-now job and writes .run record"
+    (Option.is_some run_file);
+  check "daemon run mirrors .run record to outbox"
+    (Option.is_some (find_run_file outbox_dir));
+  check "daemon run record passes pp-cron verify"
+    (quiet ("./pp_cron.exe verify " ^ Filename.quote runs_dir) = 0);
+  (match run_file with
+   | Some f -> (
+     match Spec.read_record (Filename.concat runs_dir f) with
+     | Ok r ->
+       check "daemon run record is Ok with expected output"
+         (r.Spec.verdict = `Ok && has_sub r.Spec.log_tail "sundial-e2e-ok")
+     | Error _ -> check "daemon run record readable" false)
+   | None -> ());
+  check "daemon status reports alive while running"
+    (quiet ("./pp_cron.exe status --state " ^ Filename.quote e2e_state) = 0);
+  check "second daemon run exits 0 cleanly"
+    (quiet
+       ("./pp_cron.exe run --jobs " ^ Filename.quote e2e_jobs ^ " --state "
+      ^ Filename.quote e2e_state ^ " --box test-box")
+    = 0);
+  write_file (Filename.concat e2e_jobs "bad.sexp") "(job \"bad\" (unknown 1))";
+  Unix.kill daemon_pid Sys.sighup;
+  Unix.sleepf 0.3;
+  check "SIGHUP with corrupt file keeps previous valid job set alive"
+    (quiet ("./pp_cron.exe status --state " ^ Filename.quote e2e_state) = 0);
+  (match Spec.read_file (Filename.concat e2e_state "status.json") with
+   | Ok s ->
+     check "status.json still reports 1 loaded job after failed reload"
+       (has_sub s "\"jobs_loaded\":1")
+   | Error _ -> check "status.json readable after failed reload" false);
+  Unix.kill daemon_pid Sys.sigterm;
+  let _, d_status = Unix.waitpid [] daemon_pid in
+  check "daemon exits 0 on SIGTERM" (d_status = Unix.WEXITED 0);
+  check "daemon status reports stopped after SIGTERM"
+    (quiet ("./pp_cron.exe status --state " ^ Filename.quote e2e_state) = 1);
 
   if !failures = 0 then Printf.printf "pp-cron spec: %d checks, all laws hold\n" !checks
   else begin

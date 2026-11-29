@@ -36,15 +36,20 @@
  (modules heartbeat)
  (libraries spec sched))
 
+(library
+ (name daemon)
+ (modules daemon)
+ (libraries spec policies envfile sched exec heartbeat unix))
+
 (executable
  (name pp_cron)
  (modules pp_cron)
- (libraries spec unix))
+ (libraries spec daemon unix))
 
 (test
  (name test_spec)
  (modules test_spec)
- (libraries spec policies envfile triage outbox sched exec heartbeat unix)
+ (libraries spec policies envfile triage outbox sched exec heartbeat daemon unix)
  (deps pp_cron.exe (glob_files jobs/*.sexp)))
 
 ; card a88d99 asks for the daemon-side binary to be named pp-cron.exe.

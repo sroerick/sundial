@@ -1,14 +1,59 @@
-(* pp-cron command line. S1 (card a88d99) shipped `check`: the record,
-   the schedule grammar and its validation. Card e1cf5e32 adds central's
-   half: `ingest` verifies the box's evidence before anything is stored,
-   and `verify` recomputes it over the stored records, naming the run_id
-   of any record altered at rest. No scheduler, no executor. *)
+(* pp-cron command line: check, ingest, verify, run (scheduler daemon), status. *)
 
 let usage =
   "usage: pp-cron check [<jobs-dir>...]\n\
   \       pp-cron ingest <store-dir> <record-file>...\n\
   \       pp-cron verify <store-dir>\n\
-  \  (default jobs directory: /etc/pp-cron/jobs)"
+  \       pp-cron run [--jobs DIR] [--state DIR] [--box ID] [--fire-now JOB]\n\
+  \       pp-cron status [--state DIR]\n\
+  \  (default jobs directory: /etc/pp-cron/jobs, or <state>/jobs)"
+
+let default_state_dir () =
+  match Sys.getenv_opt "SUNDIAL_STATE_ROOT" with
+  | Some s when String.trim s <> "" -> String.trim s
+  | _ ->
+    let home = Option.value (Sys.getenv_opt "HOME") ~default:"." in
+    Filename.concat (Filename.concat (Filename.concat home ".local") "share") "sundial"
+
+let default_jobs_dir ~state_explicit ~state_dir =
+  let state_jobs = Filename.concat state_dir "jobs" in
+  if state_explicit || Option.is_some (Sys.getenv_opt "SUNDIAL_STATE_ROOT")
+     || (not (Sys.file_exists "/etc/pp-cron/jobs") && Sys.file_exists state_jobs)
+  then state_jobs
+  else "/etc/pp-cron/jobs"
+
+let parse_run_args args =
+  let jobs = ref None and state = ref None and box = ref "" and fire_now = ref [] in
+  let rec go = function
+    | [] -> Ok ()
+    | "--jobs" :: d :: rest -> jobs := Some d; go rest
+    | "--state" :: d :: rest -> state := Some d; go rest
+    | "--box" :: b :: rest -> box := b; go rest
+    | "--fire-now" :: j :: rest -> fire_now := j :: !fire_now; go rest
+    | flag :: _ -> Error ("pp-cron run: unknown or incomplete option " ^ flag)
+  in
+  match go args with
+  | Error m -> Error m
+  | Ok () ->
+    let state_explicit = Option.is_some !state in
+    let state_dir = Option.value !state ~default:(default_state_dir ()) in
+    let jobs_dir =
+      match !jobs with
+      | Some d -> d
+      | None -> default_jobs_dir ~state_explicit ~state_dir
+    in
+    Ok
+      { Daemon.jobs_dir;
+        state_dir;
+        box = !box;
+        fire_now = List.rev !fire_now;
+        max_ticks = None }
+
+let parse_status_args args =
+  match args with
+  | [] -> Ok (default_state_dir ())
+  | [ "--state"; d ] -> Ok d
+  | flag :: _ -> Error ("pp-cron status: unknown or incomplete option " ^ flag)
 
 let () =
   match Array.to_list Sys.argv with
@@ -47,8 +92,20 @@ let () =
     | errs ->
       List.iter (fun e -> prerr_endline ("pp-cron: " ^ e)) errs;
       exit 1)
-  | _ :: ("run" | "status" | "serve") :: _ ->
-    prerr_endline "pp-cron: not implemented in this card (record + check only)";
+  | _ :: "run" :: rest -> (
+    match parse_run_args rest with
+    | Error m ->
+      prerr_endline m;
+      exit 2
+    | Ok cfg -> exit (Daemon.run_daemon cfg))
+  | _ :: "status" :: rest -> (
+    match parse_status_args rest with
+    | Error m ->
+      prerr_endline m;
+      exit 2
+    | Ok state_dir -> exit (Daemon.status ~state_dir))
+  | _ :: "serve" :: _ ->
+    prerr_endline "pp-cron: serve is not implemented (use status)";
     exit 2
   | _ ->
     prerr_endline usage;

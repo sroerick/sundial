@@ -315,13 +315,20 @@ let start_stub ~sw ~env ~paths ~runs_status =
     Httpun_eio.Server.create_connection_handler ~request_handler
       ~error_handler ~sw
   in
-  Eio.Fiber.fork ~sw (fun () ->
-    try
-      while true do
-        Eio.Net.accept_fork socket ~sw ~on_error:(fun _ -> ())
-          (fun flow addr -> conn_handler addr flow)
-      done
-    with Eio.Cancel.Cancelled _ -> ());
+  (* A daemon fiber: the switch cancels it once the test body is done, so a
+     client test never waits on the accept loop. Each connection is handled
+     to completion before the next accept. *)
+  let accept_loop () =
+    let rec loop () =
+      let flow, addr = Eio.Net.accept ~sw socket in
+      Fun.protect
+        ~finally:(fun () -> try Eio.Flow.close flow with _ -> ())
+        (fun () -> try conn_handler addr flow with _ -> ());
+      loop ()
+    in
+    try loop () with Eio.Cancel.Cancelled _ -> `Stop_daemon
+  in
+  Eio.Fiber.fork_daemon ~sw accept_loop;
   port
 
 let test_e2e () =

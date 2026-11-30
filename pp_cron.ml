@@ -10,8 +10,12 @@ let usage =
   \       pp-cron verify <store-dir>\n\
   \       pp-cron run [--jobs DIR] [--state DIR] [--box ID] [--fire-now JOB]\n\
   \                   [--central URL] [--token-file FILE] [--retention-days N]\n\
-  \       pp-cron status [--state DIR]\n\
-\       pp-cron serve [--env-file FILE] [--apply-schema]\n\
+\       pp-cron status [--state DIR]
+\       pp-cron task-surface [--lane cards|borg|all] [--state S] [--project P]
+\                           [--borg-dir DIR] [--ledger FILE] [--audit-dir DIR]
+\                           [--requirements FILE] [--out FILE] [--ship]
+\                           [--state-dir DIR]
+\       pp-cron serve [--env-file FILE] [--apply-schema]
 \       pp-cron ship [--state DIR] [--box ID] [--central URL]\n\
 \                    [--token-file FILE] [--once]\n\
   \  (default jobs directory: /etc/pp-cron/jobs, or <state>/jobs)"
@@ -291,6 +295,93 @@ let cmd_serve rest =
           prerr_endline "pp-cron serve: fatal error";
           1)))
 
+let parse_task_surface_args args =
+  let default = Task_surface.sources_of_env () in
+  let borg_dir = ref default.Task_surface.borg_dir in
+  let ledger = ref default.Task_surface.ledger in
+  let audit_dir = ref default.Task_surface.audit_dir in
+  let requirements = ref default.Task_surface.requirements in
+  let lane = ref "all" and state = ref None and project = ref None in
+  let out = ref None and ship = ref false and state_dir = ref None in
+  let rec go = function
+    | [] -> Ok ()
+    | "--borg-dir" :: value :: rest ->
+      borg_dir := value;
+      go rest
+    | "--ledger" :: value :: rest ->
+      ledger := value;
+      go rest
+    | "--audit-dir" :: value :: rest ->
+      audit_dir := value;
+      go rest
+    | "--requirements" :: value :: rest ->
+      requirements := value;
+      go rest
+    | "--lane" :: value :: rest ->
+      lane := value;
+      go rest
+    | "--state" :: value :: rest ->
+      state := Some value;
+      go rest
+    | "--project" :: value :: rest ->
+      project := Some value;
+      go rest
+    | "--out" :: value :: rest ->
+      out := Some value;
+      go rest
+    | "--state-dir" :: value :: rest ->
+      state_dir := Some value;
+      go rest
+    | "--ship" :: rest ->
+      ship := true;
+      go rest
+    | flag :: _ ->
+      Error ("pp-cron task-surface: unknown or incomplete option " ^ flag)
+  in
+  match go args with
+  | Error message -> Error message
+  | Ok () ->
+    if not (List.mem !lane Task_surface.all_lanes) then
+      Error "pp-cron task-surface: --lane expects cards, borg or all"
+    else
+      Ok
+        ( { Task_surface.borg_dir = !borg_dir;
+            ledger = !ledger;
+            audit_dir = !audit_dir;
+            requirements = !requirements },
+          { Task_surface.lane = !lane; state = !state; project = !project },
+          !out,
+          !ship,
+          !state_dir )
+
+let cmd_task_surface rest =
+  match parse_task_surface_args rest with
+  | Error message ->
+    prerr_endline message;
+    2
+  | Ok (sources, selection, out, ship, state_dir) -> (
+    match (try Ok (Task_surface.load sources) with Sys_error m -> Error m) with
+    | Error message ->
+      prerr_endline ("pp-cron task-surface: " ^ message);
+      1
+    | Ok model ->
+      let json = Task_surface.render ~selection model in
+      (match out with
+       | None -> print_endline (Yojson.Safe.pretty_to_string json)
+       | Some path ->
+         let channel = open_out_bin path in
+         Fun.protect
+           ~finally:(fun () -> close_out_noerr channel)
+           (fun () ->
+             output_string channel (Yojson.Safe.pretty_to_string json);
+             output_char channel '\n');
+         Printf.printf "wrote %s\n" path);
+      if ship then begin
+        let outbox, id = Task_surface.ship ?state_dir json in
+        Printf.printf "queued %s in %s\n" id outbox
+      end;
+      0)
+
 let commands : (string * (string list -> int)) list =
   [ ("check", cmd_check);
     ("ingest", cmd_ingest);
@@ -298,6 +389,7 @@ let commands : (string * (string list -> int)) list =
     ("run", cmd_run);
     ("status", cmd_status);
     ("ship", cmd_ship);
+    ("task-surface", cmd_task_surface);
     ("serve", cmd_serve) ]
 
 let () =

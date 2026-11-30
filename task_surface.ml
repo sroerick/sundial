@@ -524,3 +524,49 @@ let render ?(selection = default_selection) model =
 
 let string_of_json ?selection model =
   render ?selection model |> Yojson.Safe.pretty_to_string
+
+(* ------------------------------------------------------------------ *)
+(* Shipping                                                            *)
+(* ------------------------------------------------------------------ *)
+
+(* Sundial already reports through the log outbox: observability-ship.py
+   `logs` drains <state>/outbox.jsonl and posts each row to /api/logs on the
+   central server. A snapshot rides that path as one log event; no second
+   transport and no second cursor. *)
+
+let default_state_dir () =
+  getenv_default "SUNDIAL_STATE_ROOT"
+    (Filename.concat (Filename.concat (home ()) ".local/share") "sundial")
+
+let rec mkdir_p path =
+  if path <> "" && path <> "/" && not (Sys.file_exists path) then begin
+    mkdir_p (Filename.dirname path);
+    try Unix.mkdir path 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+  end
+
+let ship ?state_dir json =
+  let state_dir = match state_dir with Some dir -> dir | None -> default_state_dir () in
+  let now = Unix.gettimeofday () in
+  let tm = Unix.gmtime now in
+  let id =
+    Printf.sprintf "task-surface-%04d%02d%02d" (tm.Unix.tm_year + 1900)
+      (tm.Unix.tm_mon + 1) tm.Unix.tm_mday
+  in
+  let event =
+    `Assoc
+      [ ("id", `String id);
+        ("occurred_at", `String (iso8601 now));
+        ("kind", `String "task-surface");
+        ("snapshot", json) ]
+  in
+  mkdir_p state_dir;
+  let outbox = Filename.concat state_dir "outbox.jsonl" in
+  let channel =
+    open_out_gen [ Open_append; Open_creat; Open_binary ] 0o600 outbox
+  in
+  Fun.protect
+    ~finally:(fun () -> close_out_noerr channel)
+    (fun () ->
+      output_string channel (Yojson.Safe.to_string event);
+      output_char channel '\n');
+  (outbox, id)

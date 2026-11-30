@@ -282,7 +282,10 @@ let cmd_serve rest =
         2
       | Ok config -> (
         try
-          ignore (Server.run ~apply_schema config);
+            ignore
+              (Server.run ~apply_schema
+                 ~task_surface:(Task_surface.sources_of_env ())
+                 config);
           0
         with
         | Pg_wire.Connection_error _ ->

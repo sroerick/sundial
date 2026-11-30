@@ -22,17 +22,19 @@ type t = {
   body_timeout : float;
   now : unit -> float;
   maintenance : bool;
+  task_surface : Task_surface.sources option;
 }
 
 let create ?(max_body_bytes = default_max_body_bytes)
     ?(body_timeout = default_body_timeout) ?(now = Unix.gettimeofday)
-    ?(maintenance = true) ~config ~backend () =
-  { config; backend; max_body_bytes; body_timeout; now; maintenance }
+    ?(maintenance = true) ?task_surface ~config ~backend () =
+  { config; backend; max_body_bytes; body_timeout; now; maintenance; task_surface }
 
 exception Bad_request of string
 exception Payload_too_large
 exception Forbidden of string
 exception Unauthorized
+exception Unavailable of string
 
 (* ------------------------------------------------------------------ *)
 (* Request helpers                                                     *)
@@ -293,6 +295,7 @@ type route =
   | Cron_heartbeat
   | Cron_summary
   | Cron_maintenance
+  | Task_surface
 
 let route_of_path = function
   | "/healthz" | "/api/healthz" -> Some Health
@@ -303,6 +306,7 @@ let route_of_path = function
   | "/api/cron/heartbeat" -> Some Cron_heartbeat
   | "/api/cron/summary" -> Some Cron_summary
   | "/api/cron/maintenance" -> Some Cron_maintenance
+  | "/api/task-surface" -> Some Task_surface
   | _ -> None
 
 let methods_of = function
@@ -310,6 +314,7 @@ let methods_of = function
   | Logs | Sessions | Cron_heartbeat | Cron_maintenance -> [ "POST" ]
   | Cron_runs | Cron_jobs -> [ "GET"; "POST" ]
   | Cron_summary -> [ "GET" ]
+  | Task_surface -> [ "GET" ]
 
 (* ------------------------------------------------------------------ *)
 (* Handlers                                                            *)
@@ -467,6 +472,25 @@ let principal_or_unauthorized t headers =
   | Some principal -> principal
   | None -> raise Unauthorized
 
+let read_task_surface t reqd _principal query =
+  match t.task_surface with
+  | None -> raise (Unavailable "task surface is not configured")
+  | Some sources ->
+    let lane = Option.value (List.assoc_opt "lane" query) ~default:"all" in
+    if not (List.mem lane Task_surface.all_lanes) then
+      raise (Bad_request "lane must be cards, borg or all");
+    let selection : Task_surface.selection =
+      { lane;
+        state = List.assoc_opt "state" query;
+        project = List.assoc_opt "project" query }
+    in
+    let model =
+      try Task_surface.load sources
+      with Sys_error _ ->
+        raise (Unavailable "task surface sources are unavailable")
+    in
+    send_json reqd 200 (Task_surface.render ~selection model)
+
 let dispatch t ~clock reqd meth target headers = function
   | Health -> health t reqd
   | Logs -> write_logs t ~clock reqd (principal_or_unauthorized t headers) headers
@@ -487,9 +511,12 @@ let dispatch t ~clock reqd meth target headers = function
     if String.equal meth "GET" then
       read_cron_jobs t reqd principal (query_of_target target)
     else write_cron_jobs t ~clock reqd principal headers
-  | Cron_summary ->
-    read_cron_summary t reqd (principal_or_unauthorized t headers)
-      (query_of_target target)
+    | Cron_summary ->
+      read_cron_summary t reqd (principal_or_unauthorized t headers)
+        (query_of_target target)
+    | Task_surface ->
+      read_task_surface t reqd (principal_or_unauthorized t headers)
+        (query_of_target target)
 
 let handle t ~clock reqd =
   let request = Httpun.Reqd.request reqd in
@@ -520,7 +547,9 @@ let handle t ~clock reqd =
             (("WWW-Authenticate", "Bearer realm=\"observability\"")
              :: close_header)
           reqd 401 (error_body "unauthorized")
-      | Wire.Validation_error message ->
+        | Unavailable message ->
+          send_json ~headers:close_header reqd 503 (error_body message)
+        | Wire.Validation_error message ->
         send_json ~headers:close_header reqd 400 (error_body message)
       | Pg_wire.Connection_error _ ->
         send_json reqd 503 (error_body "database unavailable")
@@ -647,7 +676,7 @@ let start_maintenance t ~sw ~clock =
 (* Entry point                                                         *)
 (* ------------------------------------------------------------------ *)
 
-let run ?(apply_schema = false) (config : Obs_config.t) =
+let run ?(apply_schema = false) ?task_surface (config : Obs_config.t) =
   Eio_main.run (fun env ->
       Eio.Switch.run (fun sw ->
           let net = Eio.Stdenv.net env in
@@ -665,7 +694,7 @@ let run ?(apply_schema = false) (config : Obs_config.t) =
           let pool = Pg_wire.create_pool ~env ~sw params in
           let backend = Obs_db.make_pg_backend pool in
           if apply_schema then backend.Obs_db.apply_schema ();
-          let t = create ~config ~backend () in
+            let t = create ~config ~backend ?task_surface () in
           let socket =
             listen ~net ~sw ~host:config.Obs_config.bind_host
               ~port:config.Obs_config.bind_port

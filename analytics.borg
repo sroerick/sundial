@@ -1,0 +1,89 @@
+(project sundial-analytics
+ (doc "Task-count snapshot: one versioned surface over the factory's work. Four units (chapters, borg requirements, borg execution records, cards) are reported with their own labels; the snapshot never adds them together.")
+ (status implemented)
+ (convention ocaml-dune)
+ (no-inline)
+
+ (section contract
+  (doc "The shape a consumer can rely on: schema sundial.task-surface/1, generated_at, four labelled totals, per-lane, per-state and per-project counts, and the filters that were applied.")
+  (status implemented)
+  (details
+   (doc (|
+        totals always names its unit: chapters, borg_requirements,
+        borg_execution_records, cards. A total that a filter makes
+        inapplicable is null, never zero; zero means the unit was counted
+        and came out empty. unit_note states the rule in the payload
+        itself so a dashboard cannot silently sum the four.
+
+        The snapshot is an aggregate cube. Every printed total is the sum
+        of the matching cells of a project x state matrix, so filtering
+        selects cells instead of recomputing an unrelated number.
+       |))))
+
+ (section units
+  (doc "Four sources, four denominators: an inventory row, an executable .borg leaf, a brg_*.json execution record, and a distinct ledger card identity.")
+  (status implemented)
+  (details
+   (doc (|
+        chapters: notes/audits/data/all.rows.tsv, one row per audited
+        .borg chapter with its verdict.
+
+        borg_requirements: the factory derive
+        (factory/borg_audit.py --json) over the .borg corpus, one
+        executable leaf per execution declaration. The factory's own
+        requirement mapping is what projects these to PP; this surface
+        reads the same derive and does not depend on the live PP card
+        projection, which is empty by design.
+
+        borg_execution_records: the brg_*.json files in the factory state
+        root, one record per execution id.
+
+        cards: distinct card_id values in ledger.jsonl joined to the
+        execution records for state and project. Attempts and repeated
+        ledger rows collapse to one card.
+       |))))
+
+ (section filtering
+  (doc "lane=cards|borg|all, state=, project=. Lane chooses units; state applies only to work state; project narrows every unit through its own key.")
+  (status implemented)
+  (details
+   (doc (|
+        lane=cards reports only cards; lane=borg reports execution
+        records and requirements; lane=all reports all four. A state
+        filter matches the execution state on cards and records, and
+        leaves chapters and requirements null because they carry no work
+        state. project= uses the path prefix for chapters and
+        requirements and the claim prefix for records and cards, so one
+        project value means the same project in every unit.
+       |))))
+
+ (section shipping
+  (doc "The snapshot rides Sundial's existing log outbox; there is no second transport.")
+  (status implemented)
+  (details
+   (doc (|
+        pp-cron task-surface --ship appends one event to
+        <SUNDIAL_STATE_ROOT>/outbox.jsonl, the file observability-ship.py
+        logs already drains to /api/logs on the central server. The event
+        id is task-surface-YYYYMMDD, so a same-day replay is
+        deduplicated. The HTTP surface is GET /api/task-surface on the
+        existing server, with the same lane/state/project query
+        parameters and the same bearer authentication as the other
+        reads.
+       |))))
+
+ (section verification
+  (doc "The counting and filtering laws are unit-tested; the live snapshot and the HTTP response are measured, not asserted.")
+  (status implemented)
+  (execution
+   (scope m1)
+   (kind test))
+  (verify
+   (test "sundial test_task_surface: seven tests over fixtures pin the four separate totals, card identity deduplication, lane/state/project filters, null-not-zero for inapplicable units, and filter echoing; dune build --root sundial and dune runtest --root sundial are green."))
+  (details
+   (doc (|
+        The fixture tests are deliberately not a snapshot of one day's
+        numbers. The observed live totals belong in the landing artifact
+        beside the command that produced them.
+       |))))
+)

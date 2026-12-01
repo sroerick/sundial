@@ -91,7 +91,13 @@
  (name test_spec)
  (modules test_spec)
  (libraries spec policies envfile triage outbox sched exec heartbeat daemon unix)
- (deps pp_cron.exe (glob_files jobs/*.sexp)))
+ (deps pp_cron.exe (glob_files jobs/*.sexp) pp-cron.borg))
+
+(test
+ (name test_open_questions)
+ (modules test_open_questions)
+ (libraries spec unix)
+ (deps pp-cron.borg))
 
 (test
  (name test_wire)

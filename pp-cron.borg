@@ -856,7 +856,7 @@
 
  (section open-questions
   (doc "Recorded so the next session does not relitigate from scratch")
-  (status planned)
+  (status implemented)
   (execution
    (scope m1)
    (kind code))
@@ -881,6 +881,11 @@
           split is deliberately written along that seam.
         . PP projection (subsection lens): which space, which prim type,
           and whether the board wants one row per run or per day.
+
+        sundial/test_open_questions.ml pins this list: closing a question means
+        replacing it with its answer in the same edit, never deleting it.
+        An open question here is a recorded decision, not an unfinished
+        sentence.
        |))))
 
  (section readme

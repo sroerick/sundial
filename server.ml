@@ -296,6 +296,7 @@ type route =
   | Cron_summary
   | Cron_maintenance
   | Task_surface
+  | Public_factory
 
 let route_of_path = function
   | "/healthz" | "/api/healthz" -> Some Health
@@ -307,6 +308,7 @@ let route_of_path = function
   | "/api/cron/summary" -> Some Cron_summary
   | "/api/cron/maintenance" -> Some Cron_maintenance
   | "/api/task-surface" -> Some Task_surface
+  | "/api/public/factory" | "/api/logs/public/factory" -> Some Public_factory
   | _ -> None
 
 let methods_of = function
@@ -315,6 +317,7 @@ let methods_of = function
   | Cron_runs | Cron_jobs -> [ "GET"; "POST" ]
   | Cron_summary -> [ "GET" ]
   | Task_surface -> [ "GET" ]
+  | Public_factory -> [ "GET" ]
 
 (* ------------------------------------------------------------------ *)
 (* Handlers                                                            *)
@@ -517,6 +520,9 @@ let dispatch t ~clock reqd meth target headers = function
     | Task_surface ->
       read_task_surface t reqd (principal_or_unauthorized t headers)
         (query_of_target target)
+    | Public_factory ->
+      let doc = t.backend.Obs_db.latest_public_factory () in
+      send_json ~headers:[ ("Access-Control-Allow-Origin", "*") ] reqd 200 doc
 
 let handle t ~clock reqd =
   let request = Httpun.Reqd.request reqd in

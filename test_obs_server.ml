@@ -779,6 +779,36 @@ let routing () =
 
 (* ------------------------------------------------------------------ *)
 
+let public_factory () =
+  with_server (Obs_db.make_memory_backend ()) (fun env ~sw ~port ->
+      let r0 = raw_request ~env ~sw ~port ~meth:"GET" ~path:"/api/public/factory" () in
+      Alcotest.(check int) "empty 200" 200 r0.status;
+      let j0 = Yojson.Safe.from_string r0.body in
+      let open Yojson.Safe.Util in
+      Alcotest.(check bool) "ok true" true (j0 |> member "ok" |> to_bool);
+      Alcotest.(check bool) "snapshot null" true (j0 |> member "snapshot" = `Null);
+      let body =
+        {|{"box":"laptop-a","events":[{"id":"fl-1","occurred_at":"2026-12-01T00:00:00Z","kind":"factory-live","snapshot":{"velocity":{"commits_24h":17}}}]}|}
+      in
+      let r1 =
+        raw_request ~env ~sw ~port ~meth:"POST" ~path:"/api/logs"
+          ~headers:[ ("Authorization", "Bearer unit-test-token");
+                     ("Content-Type", "application/json") ]
+          ~body ()
+      in
+      Alcotest.(check int) "ingest 200" 200 r1.status;
+      List.iter
+        (fun path ->
+          let r = raw_request ~env ~sw ~port ~meth:"GET" ~path () in
+          Alcotest.(check int) ("public 200 " ^ path) 200 r.status;
+          let j = Yojson.Safe.from_string r.body in
+          Alcotest.(check string) "box" "laptop-a" (j |> member "box" |> to_string);
+          Alcotest.(check int) "commits_24h" 17
+            (j |> member "snapshot" |> member "velocity" |> member "commits_24h" |> to_int);
+          Alcotest.(check int) "log_events_stored" 1
+            (j |> member "archive" |> member "log_events_stored" |> to_int))
+        [ "/api/public/factory"; "/api/logs/public/factory" ])
+
 let () =
   Alcotest.run "obs_server"
     [ ( "health",
@@ -804,4 +834,5 @@ let () =
         [ Alcotest.test_case "validation" `Quick validation_matrix;
           Alcotest.test_case "content and length" `Quick framing_matrix;
           Alcotest.test_case "database errors" `Quick database_errors ] );
-      ("routing", [ Alcotest.test_case "methods and 404" `Quick routing ]) ]
+      ("routing", [ Alcotest.test_case "methods and 404" `Quick routing ]);
+      ("public", [ Alcotest.test_case "public factory snapshot" `Quick public_factory ]) ]

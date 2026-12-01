@@ -278,6 +278,7 @@ type backend = {
   rollup_and_purge :
     now:float -> run_retention_days:int -> heartbeat_retention_days:int ->
     unit -> purge_counts;
+  latest_public_factory : unit -> Yojson.Safe.t;
 }
 
 (* ------------------------------------------------------------------ *)
@@ -916,6 +917,58 @@ let make_pg_backend pool =
                 [ Some (float_param heartbeat_cutoff) ]
             in
             { folded_runs; deleted_runs; deleted_heartbeats }));
+    latest_public_factory =
+      (fun () ->
+        with_conn (fun conn ->
+          let count_rows, _ =
+            Pg_wire.query conn
+              {sql|SELECT (SELECT count(*) FROM session_summaries)::text, (SELECT count(*) FROM log_events)::text|sql}
+              []
+          in
+          let sessions_stored, log_events_stored =
+            match count_rows with
+            | [ row ] ->
+              (int_of_string (pg_required row 0), int_of_string (pg_required row 1))
+            | _ -> (0, 0)
+          in
+          let snap_rows, _ =
+            Pg_wire.query conn
+              {sql|SELECT box, to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), payload::text FROM log_events WHERE payload->>'kind' = 'factory-live' ORDER BY occurred_at DESC NULLS LAST, received_at DESC LIMIT 1|sql}
+              []
+          in
+          let archive =
+            `Assoc
+              [ ("sessions_stored", `Int sessions_stored);
+                ("log_events_stored", `Int log_events_stored) ]
+          in
+          match snap_rows with
+          | [ row ] ->
+            let box = pg_required row 0 in
+            let received_at = pg_required row 1 in
+            let payload_json = Yojson.Safe.from_string (pg_required row 2) in
+            let snapshot =
+              match payload_json with
+              | `Assoc fields ->
+                (match List.assoc_opt "snapshot" fields with
+                 | Some snap -> snap
+                 | None -> payload_json)
+              | other -> other
+            in
+            `Assoc
+              [ ("ok", `Bool true);
+                ("schema", `String "sundial.factory-live/1");
+                ("box", `String box);
+                ("received_at", `String received_at);
+                ("archive", archive);
+                ("snapshot", snapshot) ]
+          | _ ->
+            `Assoc
+              [ ("ok", `Bool true);
+                ("schema", `String "sundial.factory-live/1");
+                ("box", `Null);
+                ("received_at", `Null);
+                ("archive", archive);
+                ("snapshot", `Null) ]));
   }
 
 (* ------------------------------------------------------------------ *)
@@ -943,6 +996,7 @@ let make_memory_backend ?(clock = Unix.gettimeofday) () =
   let jobs = Hashtbl.create 8 in
   let beats = Hashtbl.create 32 in
   let rollups = Hashtbl.create 8 in
+  let latest_factory = ref None in
   let beat_key ts =
     Int64.of_float (Float.round (ts *. 1_000_000.)) |> Int64.to_string
   in
@@ -1043,7 +1097,24 @@ let make_memory_backend ?(clock = Unix.gettimeofday) () =
             if Hashtbl.mem logs (box, e.event_id) then ()
             else begin
               Hashtbl.add logs (box, e.event_id) ();
-              incr inserted
+              incr inserted;
+              (try
+                 match Yojson.Safe.from_string e.payload_json with
+                 | `Assoc fields
+                   when List.assoc_opt "kind" fields = Some (`String "factory-live") ->
+                   let snap =
+                     match List.assoc_opt "snapshot" fields with
+                     | Some sn -> sn
+                     | None -> `Assoc fields
+                   in
+                   let rec_ts =
+                     match e.occurred_at with
+                     | Some ts -> ts
+                     | None -> utc_day (clock ())
+                   in
+                   latest_factory := Some (box, rec_ts, snap)
+                 | _ -> ()
+               with _ -> ())
             end)
           events;
         let accepted = List.length events in
@@ -1241,4 +1312,28 @@ let make_memory_backend ?(clock = Unix.gettimeofday) () =
         { folded_runs = List.length expired;
           deleted_runs = List.length expired;
           deleted_heartbeats = List.length expired_beats });
+    latest_public_factory =
+      (fun () ->
+        let archive =
+          `Assoc
+            [ ("sessions_stored", `Int (Hashtbl.length sessions));
+              ("log_events_stored", `Int (Hashtbl.length logs)) ]
+        in
+        match !latest_factory with
+        | Some (box, received_at, snapshot) ->
+          `Assoc
+            [ ("ok", `Bool true);
+              ("schema", `String "sundial.factory-live/1");
+              ("box", `String box);
+              ("received_at", `String received_at);
+              ("archive", archive);
+              ("snapshot", snapshot) ]
+        | None ->
+          `Assoc
+            [ ("ok", `Bool true);
+              ("schema", `String "sundial.factory-live/1");
+              ("box", `Null);
+              ("received_at", `Null);
+              ("archive", archive);
+              ("snapshot", `Null) ]);
   }

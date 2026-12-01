@@ -882,4 +882,22 @@
         . PP projection (subsection lens): which space, which prim type,
           and whether the board wants one row per run or per day.
        |))))
+
+ (section readme
+  (doc "Public sundial/README.md documenting Sundial (pp-cron scheduler daemon, outbox shipper, and central observability HTTP server).")
+  (status planned)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "sundial/README.md exists, documents pp-cron scheduling, job .sexp format, outbox shipping, pp-cron serve HTTP routes (including /api/public/factory and /api/task-surface), passes borge lint --rule=project-has-readme sundial with 0 warnings, and dune runtest --root=sundial --force passes."))
+  (details
+   (doc (|
+        Write sundial/README.md for public readers of the wyo monorepo.
+        Cover:
+        - What Sundial (`pp-cron`) does: local cron runner with heartbeats/outbox shipping AND the central OCaml/Eio Postgres observability HTTP receiver (`pp-cron.exe serve`).
+        - Job definition format (`sundial/jobs/*.sexp`) and CLI subcommands (`run`, `serve`, `status`, `task-surface`).
+        - HTTP API endpoints (`/healthz`, `/api/logs`, `/api/sessions`, `/api/cron/*`, `/api/task-surface`, `/api/public/factory`).
+        - Building and running tests (`dune build --root=sundial`, `dune runtest --root=sundial --force`).
+       |))))
 )

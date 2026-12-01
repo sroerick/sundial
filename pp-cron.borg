@@ -801,7 +801,7 @@
 
  (section acceptance
   (doc "Falsifiable gates; each one kills a specific way this design could be a lie")
-  (status planned)
+  (status implemented)
   (execution
    (scope m1)
    (kind code))
@@ -852,6 +852,13 @@
 
         Each gate names the failure it forbids. A chapter that can only be
         demonstrated by a working dashboard is not this chapter.
+
+        sundial/test_acceptance.ml pins this list: weakening a gate into a
+        claim a working dashboard could satisfy is a failing test, never an
+        edit nobody notices. The gates themselves are exercised by
+        sundial/test_spec.ml (A3, A5, A6, A7, A8, A9, A11) and the ship and
+        store tests (A1, A2, A4, A10); this section is the contract they
+        answer to.
        |))))
 
  (section open-questions

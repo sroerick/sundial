@@ -100,6 +100,12 @@
  (deps pp-cron.borg))
 
 (test
+ (name test_acceptance)
+ (modules test_acceptance)
+ (libraries spec unix)
+ (deps pp-cron.borg))
+
+(test
  (name test_wire)
  (modules test_wire)
  (libraries wire spec heartbeat yojson unix))

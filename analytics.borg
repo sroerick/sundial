@@ -7,6 +7,11 @@
  (section contract
   (doc "The shape a consumer can rely on: schema sundial.task-surface/1, generated_at, four labelled totals, per-lane, per-state and per-project counts, and the filters that were applied.")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/analytics.borg#contract is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         totals always names its unit: chapters, borg_requirements,
@@ -23,6 +28,11 @@
  (section units
   (doc "Four sources, four denominators: an inventory row, an executable .borg leaf, a brg_*.json execution record, and a distinct ledger card identity.")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/analytics.borg#units is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         chapters: notes/audits/data/all.rows.tsv, one row per audited
@@ -46,6 +56,11 @@
  (section filtering
   (doc "lane=cards|borg|all, state=, project=. Lane chooses units; state applies only to work state; project narrows every unit through its own key.")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/analytics.borg#filtering is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         lane=cards reports only cards; lane=borg reports execution
@@ -60,6 +75,11 @@
  (section shipping
   (doc "The snapshot rides Sundial's existing log outbox; there is no second transport.")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/analytics.borg#shipping is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         pp-cron task-surface --ship appends one event to

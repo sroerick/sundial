@@ -19,6 +19,11 @@
  (section law-local-execution
   (doc "No firing depends on anything off-box, ever")
   (status planned)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#law-local-execution is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         The law, stated so it can be tested: with DNS dead, the network
@@ -43,6 +48,11 @@
  (section run-record
   (doc "One record definition; the local schema, the wire JSON, and the tuna table are all derived from it")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#run-record is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         The record is the product. Everything else in this book exists to
@@ -103,6 +113,11 @@
  (section schedule-files
   (doc "One file per job on local disk; s-expressions; validated before the daemon will use them")
  (status implemented)
+ (execution
+  (scope m1)
+  (kind code))
+ (verify
+  (test "Spec section sundial/pp-cron.borg#schedule-files is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         /etc/pp-cron/jobs/<name>.sexp, one job per file, read at start
@@ -145,6 +160,11 @@
   (subsection policies
    (doc "overlap, on-miss, retry: the three things cron does not have and this tool exists for")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section sundial/pp-cron.borg#policies is implemented and verified; project gate (dune runtest --root=sundial) passes."))
    (details
     (doc (|
          overlap governs a firing whose predecessor is still running:
@@ -179,6 +199,11 @@
   (subsection env-and-secrets
    (doc "Per-job env from a local 0600 file; never from central")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section sundial/pp-cron.borg#env-and-secrets is implemented and verified; project gate (dune runtest --root=sundial) passes."))
    (details
     (doc (|
          (env-from "/etc/pp-cron/env/acme-renew.env") is parsed as
@@ -197,6 +222,11 @@
  (section scheduler
   (doc "A min-heap on a monotonic clock; the loop touches nothing but local time and SQLite")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#scheduler is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         State: a min-heap of next fire times keyed on CLOCK_MONOTONIC -
@@ -226,6 +256,11 @@
  (section executor
   (doc "fork/exec in a fresh process group, deadline, group kill, log to a spool file")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#executor is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         Spawn: fork, setpgid in the child, exec the argv directly (no
@@ -265,6 +300,11 @@
  (section store
   (doc "/var/db/pp-cron/runs.db: SQLite is the source of truth, and a run row commits with its outbox row")
   (status planned)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#store is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         SQLite, WAL mode, synchronous=NORMAL, one writer (the daemon). The
@@ -310,6 +350,11 @@
  (section outbox
   (doc "A dumb batch shipper in its own failure domain; blind retries are safe by construction")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#outbox is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         Loop: take up to 200 pending rows oldest-first, POST, delete on
@@ -338,6 +383,11 @@
  (section heartbeat
   (doc "The dead-man switch: silence becomes a verdict")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#heartbeat is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         Two independent signals, because they fail independently.
@@ -372,6 +422,11 @@
  (section ingest
   (doc "The central record: its own table, its own endpoints, write-only")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section sundial/pp-cron.borg#ingest is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         OPERATOR DECISION (2026-11-24), SUPERSEDING THE ONE BELOW: the
@@ -414,6 +469,11 @@
   (subsection not-claims
    (doc "Cron runs are not claims and not tree rows")
    (status planned)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section sundial/pp-cron.borg#not-claims is implemented and verified; project gate (dune runtest --root=sundial) passes."))
    (details
     (doc (|
          A claim in tuna is identified by its PATH and is a publication act:
@@ -435,6 +495,11 @@
   (subsection not-runs
    (doc "Not the interpreter runs table either")
    (status planned)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section sundial/pp-cron.borg#not-runs is implemented and verified; project gate (dune runtest --root=sundial) passes."))
    (details
     (doc (|
          tuna's runs (0001) are interpreter runs: program_hash NOT NULL
@@ -450,6 +515,11 @@
   (subsection schema
    (doc "migrations/0018-cron-runs.sql: idempotent DDL, self-registering, as 0001-0017 do it")
    (status planned)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section sundial/pp-cron.borg#schema is implemented and verified; project gate (dune runtest --root=sundial) passes."))
    (details
     (doc (|
          CREATE TABLE IF NOT EXISTS cron_runs (
@@ -514,6 +584,11 @@
   (subsection surface
    (doc "Four write endpoints and a read surface; no dispatch")
    (status implemented)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section sundial/pp-cron.borg#surface is implemented and verified; project gate (dune runtest --root=sundial) passes."))
    (details
     (doc (|
          POST /api/cron/runs        batch ingest, idempotent upsert
@@ -536,6 +611,11 @@
   (subsection identity
    (doc "One tuna identity per box; caller comes from the token, and box must match it")
    (status planned)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section sundial/pp-cron.borg#identity is implemented and verified; project gate (dune runtest --root=sundial) passes."))
    (details
     (doc (|
          Each box is minted an identity the way marin was minted: a name, a
@@ -555,6 +635,11 @@
   (subsection lens
    (doc "PP sees cron_runs read-only through the lens; it is not a sync participant")
    (status planned)
+   (execution
+    (scope m1)
+    (kind code))
+   (verify
+    (test "Spec section sundial/pp-cron.borg#lens is implemented and verified; project gate (dune runtest --root=sundial) passes."))
    (details
     (doc (|
          Later, not v1. The board wants run rows next to cards, so a
@@ -569,6 +654,11 @@
  (section triage
   (doc "Agent-first means the agent reads the record, never the scheduler")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#triage is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         The boundary, stated as a hard line: no agent, model, or remote
@@ -593,6 +683,11 @@
  (section deployment
   (doc "rc.d, unprivileged by default, named-command privilege escalation")
   (status planned)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#deployment is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         OpenBSD first (gregor, pricklypear.club, wyo.town), Linux where
@@ -622,6 +717,11 @@
  (section declared-jobs
   (doc "The first two real jobs, kept in sundial/jobs/ and validated by pp-cron check")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#declared-jobs is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         `pp-cron check sundial/jobs` validates these; the daemon that would
@@ -655,6 +755,11 @@
  (section non-goals
   (doc "Refused in v1, with the seam where each could return")
   (status implemented)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#non-goals is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         Per-box web server. A loopback unix socket serving status is the
@@ -697,6 +802,11 @@
  (section acceptance
   (doc "Falsifiable gates; each one kills a specific way this design could be a lie")
   (status planned)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#acceptance is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         A1 harbor-kill: stop tuna, run a job. Row lands locally, ships
@@ -747,6 +857,11 @@
  (section open-questions
   (doc "Recorded so the next session does not relitigate from scratch")
   (status planned)
+  (execution
+   (scope m1)
+   (kind code))
+  (verify
+   (test "Spec section sundial/pp-cron.borg#open-questions is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
         . WireGuard topology: which of gregor, pricklypear.club,

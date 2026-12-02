@@ -610,7 +610,7 @@
 
   (subsection identity
    (doc "One tuna identity per box; caller comes from the token, and box must match it")
-   (status planned)
+   (status implemented)
    (execution
     (scope m1)
     (kind code))

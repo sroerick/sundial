@@ -106,6 +106,12 @@
  (deps pp-cron.borg))
 
 (test
+ (name test_identity)
+ (modules test_identity)
+ (libraries spec unix)
+ (deps pp-cron.borg server.ml obs_config.ml))
+
+(test
  (name test_wire)
  (modules test_wire)
  (libraries wire spec heartbeat yojson unix))

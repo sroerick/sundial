@@ -214,6 +214,10 @@ let from_env_defaults = fun () ->
       "run retention" 90 config.Obs_config.run_retention_days;
     Alcotest.(check int)
       "heartbeat retention" 14 config.Obs_config.heartbeat_retention_days;
+    Alcotest.(check (option string))
+      "no public factory out" None config.Obs_config.public_factory_out;
+    Alcotest.(check int)
+      "public factory cache" 15 config.Obs_config.public_factory_cache_seconds;
     Alcotest.(check (list (pair string string)))
       "no box tokens" [] config.Obs_config.box_token_hashes
 
@@ -284,7 +288,9 @@ let from_env_retention = fun () ->
   let environ =
     env_with ~token:fake_admin_token
       ~extra:[ ("OBSERVABILITY_RUN_RETENTION_DAYS", "30");
-               ("OBSERVABILITY_HEARTBEAT_RETENTION_DAYS", "7") ]
+               ("OBSERVABILITY_HEARTBEAT_RETENTION_DAYS", "7");
+               ("OBSERVABILITY_PUBLIC_FACTORY_OUT", "/var/www/htdocs/wyo.town/data/factory-live.json");
+               ("OBSERVABILITY_PUBLIC_FACTORY_CACHE_SECONDS", "30") ]
       ()
   in
   match Obs_config.from_env ~environ () with
@@ -293,7 +299,13 @@ let from_env_retention = fun () ->
     Alcotest.(check int)
       "run retention" 30 config.Obs_config.run_retention_days;
     Alcotest.(check int)
-      "heartbeat retention" 7 config.Obs_config.heartbeat_retention_days
+      "heartbeat retention" 7 config.Obs_config.heartbeat_retention_days;
+    Alcotest.(check (option string))
+      "public factory out"
+      (Some "/var/www/htdocs/wyo.town/data/factory-live.json")
+      config.Obs_config.public_factory_out;
+    Alcotest.(check int)
+      "public factory cache" 30 config.Obs_config.public_factory_cache_seconds
 
 let from_env_box_only = fun () ->
   with_temp (Printf.sprintf "chereb %s\n" fake_digest) (fun path ->

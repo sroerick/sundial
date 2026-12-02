@@ -16,6 +16,7 @@ let usage =
 \                           [--requirements FILE] [--out FILE] [--ship]
 \                           [--state-dir DIR]
 \       pp-cron serve [--env-file FILE] [--apply-schema]
+\       pp-cron materialize-factory [--env-file FILE] [--out PATH]
 \       pp-cron ship [--state DIR] [--box ID] [--central URL]\n\
 \                    [--token-file FILE] [--once]\n\
   \  (default jobs directory: /etc/pp-cron/jobs, or <state>/jobs)"
@@ -385,6 +386,71 @@ let cmd_task_surface rest =
       end;
       0)
 
+let parse_materialize_factory_args args =
+  let env_file = ref None and out = ref None in
+  let rec go = function
+    | [] -> Ok (!env_file, !out)
+    | "--env-file" :: path :: rest ->
+      env_file := Some path;
+      go rest
+    | "--out" :: path :: rest ->
+      out := Some path;
+      go rest
+    | flag :: _ ->
+      Error ("pp-cron materialize-factory: unknown or incomplete option " ^ flag)
+  in
+  go args
+
+let cmd_materialize_factory rest =
+  match parse_materialize_factory_args rest with
+  | Error m ->
+    prerr_endline m;
+    2
+  | Ok (env_file, out_override) -> (
+    let environ =
+      match env_file with
+      | None -> Ok None
+      | Some path -> (
+        match Obs_config.read_env_file path with
+        | Ok env -> Ok (Some env)
+        | Error m -> Error m)
+    in
+    match environ with
+    | Error m ->
+      prerr_endline ("pp-cron materialize-factory: " ^ m);
+      2
+    | Ok environ -> (
+      match Obs_config.from_env ?environ () with
+      | Error m ->
+        prerr_endline ("pp-cron materialize-factory: " ^ m);
+        2
+      | Ok config -> (
+        let out_path =
+          match out_override with
+          | Some p when String.trim p <> "" -> Some (String.trim p)
+          | _ -> config.Obs_config.public_factory_out
+        in
+        match out_path with
+        | None ->
+          prerr_endline
+            "pp-cron materialize-factory: --out or OBSERVABILITY_PUBLIC_FACTORY_OUT is required";
+          2
+        | Some path -> (
+          try
+            Server.materialize_public_factory config ~out_path:path;
+            0
+          with
+          | Pg_wire.Connection_error _ ->
+            prerr_endline "pp-cron materialize-factory: database connection failed";
+            1
+          | Pg_wire.Query_error _ ->
+            prerr_endline "pp-cron materialize-factory: database operation failed";
+            1
+          | exn ->
+            prerr_endline
+              ("pp-cron materialize-factory: " ^ Printexc.to_string exn);
+            1))))
+
 let commands : (string * (string list -> int)) list =
   [ ("check", cmd_check);
     ("ingest", cmd_ingest);
@@ -393,7 +459,8 @@ let commands : (string * (string list -> int)) list =
     ("status", cmd_status);
     ("ship", cmd_ship);
     ("task-surface", cmd_task_surface);
-    ("serve", cmd_serve) ]
+    ("serve", cmd_serve);
+    ("materialize-factory", cmd_materialize_factory) ]
 
 let () =
   match Array.to_list Sys.argv with

@@ -18,6 +18,8 @@ type t = {
   run_retention_days : int;
   heartbeat_retention_days : int;
   box_token_hashes : (string * string) list;  (* box, sha256 hex *)
+  public_factory_out : string option;
+  public_factory_cache_seconds : int;
 }
 
 type env = (string * string) list
@@ -290,16 +292,30 @@ let from_env ?environ () =
                     integer env "OBSERVABILITY_HEARTBEAT_RETENTION_DAYS" 14 1 3650
                   with
                   | Error msg -> Error msg
-                  | Ok heartbeat_retention_days ->
-                    Ok
-                      { database_url;
-                        token;
-                        bind_host = host;
-                        bind_port;
-                        db_timeout_seconds;
-                        run_retention_days;
-                        heartbeat_retention_days;
-                        box_token_hashes })))
+                  | Ok heartbeat_retention_days -> (
+                    match
+                      integer env "OBSERVABILITY_PUBLIC_FACTORY_CACHE_SECONDS" 15 0 3600
+                    with
+                    | Error msg -> Error msg
+                    | Ok public_factory_cache_seconds ->
+                      let public_factory_out =
+                        let raw =
+                          String.trim
+                            (lookup_default env "OBSERVABILITY_PUBLIC_FACTORY_OUT" "")
+                        in
+                        if raw = "" then None else Some raw
+                      in
+                      Ok
+                        { database_url;
+                          token;
+                          bind_host = host;
+                          bind_port;
+                          db_timeout_seconds;
+                          run_retention_days;
+                          heartbeat_retention_days;
+                          box_token_hashes;
+                          public_factory_out;
+                          public_factory_cache_seconds }))))
 
 (* The admin token, when set, wins as it is unconfined in config.py. Every box
    entry is compared even after a match, and an empty bearer is refused before

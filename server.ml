@@ -23,12 +23,22 @@ type t = {
   now : unit -> float;
   maintenance : bool;
   task_surface : Task_surface.sources option;
+  public_factory_cache : (float * string) option ref;
+  public_factory_mutex : Eio.Mutex.t;
 }
 
 let create ?(max_body_bytes = default_max_body_bytes)
     ?(body_timeout = default_body_timeout) ?(now = Unix.gettimeofday)
     ?(maintenance = true) ?task_surface ~config ~backend () =
-  { config; backend; max_body_bytes; body_timeout; now; maintenance; task_surface }
+  { config;
+    backend;
+    max_body_bytes;
+    body_timeout;
+    now;
+    maintenance;
+    task_surface;
+    public_factory_cache = ref None;
+    public_factory_mutex = Eio.Mutex.create () }
 
 exception Bad_request of string
 exception Payload_too_large
@@ -171,16 +181,92 @@ let json_of_box_summary (box : Obs_db.box_summary) =
 (* Responses                                                           *)
 (* ------------------------------------------------------------------ *)
 
-let send_json ?(headers = []) reqd status json =
-  let body = Yojson.Safe.to_string json in
+let send_raw_json ?(cache_control = "no-store") ?(headers = []) reqd status body =
   let headers =
     ("Content-Type", "application/json")
     :: ("Content-Length", string_of_int (String.length body))
-    :: ("Cache-Control", "no-store")
+    :: ("Cache-Control", cache_control)
     :: headers
   in
-  let response = Httpun.Response.create ~headers:(Httpun.Headers.of_list headers) (Httpun.Status.of_code status) in
+  let response =
+    Httpun.Response.create
+      ~headers:(Httpun.Headers.of_list headers)
+      (Httpun.Status.of_code status)
+  in
   try Httpun.Reqd.respond_with_string reqd response body with _ -> ()
+
+let send_json ?(headers = []) reqd status json =
+  send_raw_json ~headers reqd status (Yojson.Safe.to_string json)
+
+let tmp_seq = Atomic.make 0
+
+let rec mkdir_p dir =
+  if dir = "" || dir = "/" || dir = "." then ()
+  else if Sys.file_exists dir then ()
+  else begin
+    mkdir_p (Filename.dirname dir);
+    try Unix.mkdir dir 0o755 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+  end
+
+let write_file_atomic path content =
+  let dir = Filename.dirname path in
+  let base = Filename.basename path in
+  mkdir_p dir;
+  let seq = Atomic.fetch_and_add tmp_seq 1 in
+  let tmp =
+    Filename.concat dir
+      (Printf.sprintf ".%s.tmp.%d.%d" base (Unix.getpid ()) seq)
+  in
+  try
+    let oc = open_out_bin tmp in
+    Fun.protect
+      ~finally:(fun () -> close_out_noerr oc)
+      (fun () ->
+        output_string oc content;
+        flush oc);
+    Unix.chmod tmp 0o644;
+    Unix.rename tmp path
+  with exn ->
+    (try Unix.unlink tmp with _ -> ());
+    raise exn
+
+let get_public_factory_body t ~force_refresh =
+  let ttl = t.config.Obs_config.public_factory_cache_seconds in
+  let now = t.now () in
+  let cached =
+    if force_refresh || ttl <= 0 then None
+    else
+      Eio.Mutex.use_ro t.public_factory_mutex (fun () ->
+          match !(t.public_factory_cache) with
+          | Some (ts, body) when now -. ts < float_of_int ttl -> Some body
+          | _ -> None)
+  in
+  match cached with
+  | Some body -> body
+  | None ->
+    let doc = t.backend.Obs_db.latest_public_factory () in
+    let body = Yojson.Safe.to_string doc in
+    let fetched_at = t.now () in
+    Eio.Mutex.use_rw ~protect:true t.public_factory_mutex (fun () ->
+        if ttl > 0 then t.public_factory_cache := Some (fetched_at, body)
+        else t.public_factory_cache := None);
+    (match t.config.Obs_config.public_factory_out with
+     | Some path -> (
+       try write_file_atomic path body
+       with
+       | Eio.Cancel.Cancelled _ as exn -> raise exn
+       | exn ->
+         Printf.eprintf "pp-cron serve: failed writing %s: %s\n%!" path
+           (Printexc.to_string exn))
+     | None -> ());
+    body
+
+let invalidate_public_factory t ~refresh_file =
+  Eio.Mutex.use_rw ~protect:true t.public_factory_mutex (fun () ->
+      t.public_factory_cache := None);
+  if refresh_file && Option.is_some t.config.Obs_config.public_factory_out then
+    try ignore (get_public_factory_body t ~force_refresh:true)
+    with Eio.Cancel.Cancelled _ as exn -> raise exn | _ -> ()
 
 let close_header = [ ("Connection", "close") ]
 
@@ -339,6 +425,8 @@ let write_logs t ~clock reqd principal headers =
   let box, events = Wire.parse_logs document in
   require_box principal box;
   let counts = t.backend.Obs_db.insert_logs box events in
+  if List.exists (fun (e : Wire.event) -> Obs_db.is_factory_live_payload e.payload_json) events then
+    invalidate_public_factory t ~refresh_file:true;
   send_json reqd 200
     (`Assoc
        [ ("ok", `Bool true);
@@ -521,8 +609,14 @@ let dispatch t ~clock reqd meth target headers = function
       read_task_surface t reqd (principal_or_unauthorized t headers)
         (query_of_target target)
     | Public_factory ->
-      let doc = t.backend.Obs_db.latest_public_factory () in
-      send_json ~headers:[ ("Access-Control-Allow-Origin", "*") ] reqd 200 doc
+      let body = get_public_factory_body t ~force_refresh:false in
+      let ttl = t.config.Obs_config.public_factory_cache_seconds in
+      let cache_control =
+        if ttl > 0 then Printf.sprintf "public, max-age=%d" ttl else "no-store"
+      in
+      send_raw_json ~cache_control
+        ~headers:[ ("Access-Control-Allow-Origin", "*") ]
+        reqd 200 body
 
 let handle t ~clock reqd =
   let request = Httpun.Reqd.request reqd in
@@ -674,13 +768,42 @@ let rollup_loop t ~clock =
   in
   go ()
 
+let materialize_loop t ~clock =
+  let rec go () =
+    (try ignore (get_public_factory_body t ~force_refresh:true)
+     with Eio.Cancel.Cancelled _ as exn -> raise exn | _ -> ());
+    Eio.Time.sleep clock 60.;
+    go ()
+  in
+  go ()
+
 let start_maintenance t ~sw ~clock =
   Eio.Fiber.fork ~sw (fun () -> sweep_loop t ~clock);
-  Eio.Fiber.fork ~sw (fun () -> rollup_loop t ~clock)
+  Eio.Fiber.fork ~sw (fun () -> rollup_loop t ~clock);
+  if Option.is_some t.config.Obs_config.public_factory_out then
+    Eio.Fiber.fork ~sw (fun () -> materialize_loop t ~clock)
 
 (* ------------------------------------------------------------------ *)
 (* Entry point                                                         *)
 (* ------------------------------------------------------------------ *)
+
+let materialize_public_factory (config : Obs_config.t) ~out_path =
+  Eio_main.run (fun env ->
+      Eio.Switch.run (fun sw ->
+          let params =
+            match
+              Pg_wire.parse_url
+                ~timeout_s:(float_of_int config.Obs_config.db_timeout_seconds)
+                config.Obs_config.database_url
+            with
+            | Ok params -> params
+            | Error _ ->
+              invalid_arg "pp-cron materialize-factory: invalid database url"
+          in
+          let pool = Pg_wire.create_pool ~env ~sw ~size:1 params in
+          let backend = Obs_db.make_pg_backend pool in
+          let doc = backend.Obs_db.latest_public_factory () in
+          write_file_atomic out_path (Yojson.Safe.to_string doc)))
 
 let run ?(apply_schema = false) ?task_surface (config : Obs_config.t) =
   Eio_main.run (fun env ->

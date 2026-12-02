@@ -137,6 +137,17 @@ CREATE TABLE IF NOT EXISTS cron_rollups (
     PRIMARY KEY (box, job, day)
 );
 
+CREATE TABLE IF NOT EXISTS factory_live_snapshots (
+    box text PRIMARY KEY REFERENCES boxes(name) ON DELETE RESTRICT,
+    event_id text NOT NULL,
+    occurred_at timestamptz,
+    received_at timestamptz NOT NULL DEFAULT now(),
+    payload jsonb NOT NULL CHECK (jsonb_typeof(payload) = 'object')
+);
+
+CREATE INDEX IF NOT EXISTS factory_live_snapshots_latest_idx
+    ON factory_live_snapshots (occurred_at DESC NULLS LAST, received_at DESC);
+
 CREATE INDEX IF NOT EXISTS cron_runs_box_occurrence_idx
     ON cron_runs (box, occurrence DESC);
 CREATE INDEX IF NOT EXISTS cron_runs_job_occurrence_idx
@@ -578,6 +589,14 @@ let index_facet pairs =
   List.iter (fun (key, value) -> Hashtbl.replace table key value) pairs;
   table
 
+let is_factory_live_payload payload_json =
+  try
+    match Yojson.Safe.from_string payload_json with
+    | `Assoc fields ->
+      List.assoc_opt "kind" fields = Some (`String "factory-live")
+    | _ -> false
+  with _ -> false
+
 let make_pg_backend pool =
   let with_conn f = Pg_wire.with_conn pool f in
   let with_tx f = with_conn (fun conn -> Pg_wire.with_tx conn f) in
@@ -608,7 +627,22 @@ let make_pg_backend pool =
                   [ Some box; Some e.event_id; e.card_id; e.run_id; e.session_id;
                     e.occurred_at; Some e.payload_json ]
               in
-              inserted := !inserted + affected)
+              inserted := !inserted + affected;
+              if is_factory_live_payload e.payload_json then
+                ignore
+                  (Pg_wire.query conn
+                     "INSERT INTO factory_live_snapshots \
+                      (box, event_id, occurred_at, received_at, payload) \
+                      VALUES ($1::text, $2::text, $3::timestamptz, now(), $4::jsonb) \
+                      ON CONFLICT (box) DO UPDATE SET \
+                        event_id = EXCLUDED.event_id, \
+                        occurred_at = EXCLUDED.occurred_at, \
+                        received_at = now(), \
+                        payload = EXCLUDED.payload \
+                      WHERE factory_live_snapshots.occurred_at IS NULL \
+                         OR EXCLUDED.occurred_at IS NULL \
+                         OR EXCLUDED.occurred_at >= factory_live_snapshots.occurred_at"
+                     [ Some box; Some e.event_id; e.occurred_at; Some e.payload_json ]))
             events;
           let accepted = List.length events in
           { accepted; inserted = !inserted; duplicates = accepted - !inserted }));
@@ -933,8 +967,19 @@ let make_pg_backend pool =
           in
           let snap_rows, _ =
             Pg_wire.query conn
-              {sql|SELECT box, to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), payload::text FROM log_events WHERE payload->>'kind' = 'factory-live' ORDER BY occurred_at DESC NULLS LAST, received_at DESC LIMIT 1|sql}
+              {sql|SELECT box, to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), payload::text FROM factory_live_snapshots ORDER BY occurred_at DESC NULLS LAST, received_at DESC LIMIT 1|sql}
               []
+          in
+          let snap_rows =
+            match snap_rows with
+            | [] ->
+              let fallback_rows, _ =
+                Pg_wire.query conn
+                  {sql|SELECT box, to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), payload::text FROM log_events WHERE payload->>'kind' = 'factory-live' ORDER BY occurred_at DESC NULLS LAST, received_at DESC LIMIT 1|sql}
+                  []
+              in
+              fallback_rows
+            | rows -> rows
           in
           let archive =
             `Assoc
@@ -996,7 +1041,9 @@ let make_memory_backend ?(clock = Unix.gettimeofday) () =
   let jobs = Hashtbl.create 8 in
   let beats = Hashtbl.create 32 in
   let rollups = Hashtbl.create 8 in
-  let latest_factory = ref None in
+  let latest_factory : (string, string option * float * string * Yojson.Safe.t) Hashtbl.t =
+    Hashtbl.create 8
+  in
   let beat_key ts =
     Int64.of_float (Float.round (ts *. 1_000_000.)) |> Int64.to_string
   in
@@ -1112,7 +1159,18 @@ let make_memory_backend ?(clock = Unix.gettimeofday) () =
                      | Some ts -> ts
                      | None -> utc_day (clock ())
                    in
-                   latest_factory := Some (box, rec_ts, snap)
+                   let should_replace =
+                     match Hashtbl.find_opt latest_factory box with
+                     | None -> true
+                     | Some (None, _, _, _) -> true
+                     | Some (Some old_occ, _, _, _) -> (
+                       match e.occurred_at with
+                       | None -> true
+                       | Some new_occ -> String.compare new_occ old_occ >= 0)
+                   in
+                   if should_replace then
+                     Hashtbl.replace latest_factory box
+                       (e.occurred_at, clock (), rec_ts, snap)
                  | _ -> ()
                with _ -> ())
             end)
@@ -1319,8 +1377,28 @@ let make_memory_backend ?(clock = Unix.gettimeofday) () =
             [ ("sessions_stored", `Int (Hashtbl.length sessions));
               ("log_events_stored", `Int (Hashtbl.length logs)) ]
         in
-        match !latest_factory with
-        | Some (box, received_at, snapshot) ->
+        let best =
+          Hashtbl.fold
+            (fun box (occ, rec_float, rec_ts, snap) acc ->
+              match acc with
+              | None -> Some (box, occ, rec_float, rec_ts, snap)
+              | Some (_, best_occ, best_float, _, _) ->
+                let cmp =
+                  match (occ, best_occ) with
+                  | Some a, Some b -> String.compare a b
+                  | Some _, None -> 1
+                  | None, Some _ -> -1
+                  | None, None -> 0
+                in
+                let newer =
+                  if cmp <> 0 then cmp > 0
+                  else Float.compare rec_float best_float >= 0
+                in
+                if newer then Some (box, occ, rec_float, rec_ts, snap) else acc)
+            latest_factory None
+        in
+        match best with
+        | Some (box, _, _, received_at, snapshot) ->
           `Assoc
             [ ("ok", `Bool true);
               ("schema", `String "sundial.factory-live/1");

@@ -6,7 +6,8 @@
 
 let base = 1_000_000.
 
-let config ?(token = "unit-test-token") ?(boxes = []) () =
+let config ?(token = "unit-test-token") ?(boxes = []) ?public_factory_out
+    ?(public_factory_cache_seconds = 15) () =
   { Obs_config.database_url = "postgresql://not-used";
     token;
     bind_host = "127.0.0.1";
@@ -14,7 +15,9 @@ let config ?(token = "unit-test-token") ?(boxes = []) () =
     db_timeout_seconds = 5;
     run_retention_days = 90;
     heartbeat_retention_days = 14;
-    box_token_hashes = boxes }
+    box_token_hashes = boxes;
+    public_factory_out;
+    public_factory_cache_seconds }
 
 let sha = Obs_config.sha256_hex
 
@@ -37,13 +40,18 @@ let to_list value = Yojson.Safe.Util.to_list value
 
 exception Stop_server
 
-let with_server ?(token = "unit-test-token") ?(boxes = [])
+let with_server ?(token = "unit-test-token") ?(boxes = []) ?cfg
     ?(max_body_bytes = Server.default_max_body_bytes) ?(now = base) backend f =
   Eio_main.run (fun env ->
       try
         Eio.Switch.run (fun sw ->
+            let server_config =
+              match cfg with
+              | Some c -> c
+              | None -> config ~token ~boxes ()
+            in
             let t =
-              Server.create ~config:(config ~token ~boxes ()) ~backend
+              Server.create ~config:server_config ~backend
                 ~max_body_bytes ~now:(fun () -> now) ~maintenance:false ()
             in
             let socket =
@@ -780,34 +788,86 @@ let routing () =
 (* ------------------------------------------------------------------ *)
 
 let public_factory () =
-  with_server (Obs_db.make_memory_backend ()) (fun env ~sw ~port ->
-      let r0 = raw_request ~env ~sw ~port ~meth:"GET" ~path:"/api/public/factory" () in
-      Alcotest.(check int) "empty 200" 200 r0.status;
-      let j0 = Yojson.Safe.from_string r0.body in
-      let open Yojson.Safe.Util in
-      Alcotest.(check bool) "ok true" true (j0 |> member "ok" |> to_bool);
-      Alcotest.(check bool) "snapshot null" true (j0 |> member "snapshot" = `Null);
-      let body =
-        {|{"box":"laptop-a","events":[{"id":"fl-1","occurred_at":"2026-12-01T00:00:00Z","kind":"factory-live","snapshot":{"velocity":{"commits_24h":17}}}]}|}
-      in
-      let r1 =
-        raw_request ~env ~sw ~port ~meth:"POST" ~path:"/api/logs"
-          ~headers:[ ("Authorization", "Bearer unit-test-token");
-                     ("Content-Type", "application/json") ]
-          ~body ()
-      in
-      Alcotest.(check int) "ingest 200" 200 r1.status;
-      List.iter
-        (fun path ->
-          let r = raw_request ~env ~sw ~port ~meth:"GET" ~path () in
-          Alcotest.(check int) ("public 200 " ^ path) 200 r.status;
-          let j = Yojson.Safe.from_string r.body in
-          Alcotest.(check string) "box" "laptop-a" (j |> member "box" |> to_string);
-          Alcotest.(check int) "commits_24h" 17
-            (j |> member "snapshot" |> member "velocity" |> member "commits_24h" |> to_int);
-          Alcotest.(check int) "log_events_stored" 1
-            (j |> member "archive" |> member "log_events_stored" |> to_int))
-        [ "/api/public/factory"; "/api/logs/public/factory" ])
+  let tmp_dir = Filename.temp_file "sundial-pub-factory-" "" in
+  Sys.remove tmp_dir;
+  Unix.mkdir tmp_dir 0o755;
+  let out_path = Filename.concat (Filename.concat tmp_dir "data") "factory-live.json" in
+  let calls = ref 0 in
+  let mem = Obs_db.make_memory_backend () in
+  let counting_backend =
+    { mem with
+      Obs_db.latest_public_factory =
+        (fun () ->
+          incr calls;
+          mem.Obs_db.latest_public_factory ()) }
+  in
+  Fun.protect
+    ~finally:(fun () ->
+      (try Sys.remove out_path with _ -> ());
+      (try Unix.rmdir (Filename.dirname out_path) with _ -> ());
+      (try Unix.rmdir tmp_dir with _ -> ()))
+    (fun () ->
+      with_server
+        ~cfg:(config ~public_factory_out:out_path ~public_factory_cache_seconds:60 ())
+        counting_backend
+        (fun env ~sw ~port ->
+          let r0 = raw_request ~env ~sw ~port ~meth:"GET" ~path:"/api/public/factory" () in
+          Alcotest.(check int) "empty 200" 200 r0.status;
+          Alcotest.(check (option string))
+            "cache-control public" (Some "public, max-age=60")
+            (header r0 "cache-control");
+          let j0 = Yojson.Safe.from_string r0.body in
+          let open Yojson.Safe.Util in
+          Alcotest.(check bool) "ok true" true (j0 |> member "ok" |> to_bool);
+          Alcotest.(check bool) "snapshot null" true (j0 |> member "snapshot" = `Null);
+          Alcotest.(check int) "initial db read count" 1 !calls;
+          let body =
+            {|{"box":"laptop-a","events":[{"id":"fl-1","occurred_at":"2026-12-01T00:00:00Z","kind":"factory-live","snapshot":{"velocity":{"commits_24h":17}}}]}|}
+          in
+          let r1 =
+            raw_request ~env ~sw ~port ~meth:"POST" ~path:"/api/logs"
+              ~headers:[ ("Authorization", "Bearer unit-test-token");
+                         ("Content-Type", "application/json") ]
+              ~body ()
+          in
+          Alcotest.(check int) "ingest 200" 200 r1.status;
+          Alcotest.(check bool) "static json materialized on ingest" true
+            (Sys.file_exists out_path);
+          let on_disk =
+            In_channel.with_open_bin out_path In_channel.input_all
+            |> Yojson.Safe.from_string
+          in
+          Alcotest.(check int) "on-disk commits_24h" 17
+            (on_disk |> member "snapshot" |> member "velocity" |> member "commits_24h" |> to_int);
+          let calls_after_ingest = !calls in
+          List.iter
+            (fun path ->
+              let r = raw_request ~env ~sw ~port ~meth:"GET" ~path () in
+              Alcotest.(check int) ("public 200 " ^ path) 200 r.status;
+              let j = Yojson.Safe.from_string r.body in
+              Alcotest.(check string) "box" "laptop-a" (j |> member "box" |> to_string);
+              Alcotest.(check int) "commits_24h" 17
+                (j |> member "snapshot" |> member "velocity" |> member "commits_24h" |> to_int);
+              Alcotest.(check int) "log_events_stored" 1
+                (j |> member "archive" |> member "log_events_stored" |> to_int))
+            [ "/api/public/factory"; "/api/logs/public/factory" ];
+          Alcotest.(check int) "GETs served from cache without extra DB reads"
+            calls_after_ingest !calls;
+          (* Older replay does not overwrite the newer snapshot. *)
+          let older =
+            {|{"box":"laptop-a","events":[{"id":"fl-0","occurred_at":"2026-11-30T00:00:00Z","kind":"factory-live","snapshot":{"velocity":{"commits_24h":3}}}]}|}
+          in
+          let r2 =
+            raw_request ~env ~sw ~port ~meth:"POST" ~path:"/api/logs"
+              ~headers:[ ("Authorization", "Bearer unit-test-token");
+                         ("Content-Type", "application/json") ]
+              ~body:older ()
+          in
+          Alcotest.(check int) "older replay 200" 200 r2.status;
+          let r3 = raw_request ~env ~sw ~port ~meth:"GET" ~path:"/api/public/factory" () in
+          let j3 = Yojson.Safe.from_string r3.body in
+          Alcotest.(check int) "newer snapshot preserved" 17
+            (j3 |> member "snapshot" |> member "velocity" |> member "commits_24h" |> to_int)))
 
 let () =
   Alcotest.run "obs_server"

@@ -956,7 +956,16 @@ let make_pg_backend pool =
         with_conn (fun conn ->
           let count_rows, _ =
             Pg_wire.query conn
-              {sql|SELECT (SELECT count(*) FROM session_summaries)::text, (SELECT count(*) FROM log_events)::text|sql}
+              {sql|SELECT
+  (CASE WHEN c_sess.reltuples > 1000 THEN c_sess.reltuples::bigint
+        ELSE (SELECT count(*) FROM session_summaries) END)::text,
+  (CASE WHEN c_logs.reltuples > 1000 THEN c_logs.reltuples::bigint
+        ELSE (SELECT count(*) FROM log_events) END)::text
+FROM pg_class c_sess, pg_class c_logs
+WHERE c_sess.relname = 'session_summaries'
+  AND c_sess.relnamespace = 'public'::regnamespace
+  AND c_logs.relname = 'log_events'
+  AND c_logs.relnamespace = 'public'::regnamespace|sql}
               []
           in
           let sessions_stored, log_events_stored =
@@ -969,17 +978,6 @@ let make_pg_backend pool =
             Pg_wire.query conn
               {sql|SELECT box, to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), payload::text FROM factory_live_snapshots ORDER BY occurred_at DESC NULLS LAST, received_at DESC LIMIT 1|sql}
               []
-          in
-          let snap_rows =
-            match snap_rows with
-            | [] ->
-              let fallback_rows, _ =
-                Pg_wire.query conn
-                  {sql|SELECT box, to_char(received_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), payload::text FROM log_events WHERE payload->>'kind' = 'factory-live' ORDER BY occurred_at DESC NULLS LAST, received_at DESC LIMIT 1|sql}
-                  []
-              in
-              fallback_rows
-            | rows -> rows
           in
           let archive =
             `Assoc

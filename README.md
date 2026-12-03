@@ -15,17 +15,18 @@ off-box.** With DNS dead and central unreachable, every job still fires and
 every run still lands in the local store. The absence of a record is data;
 central never invents a "missing" verdict for a box that was simply down.
 
-The normative specification is [`pp-cron.borg`](pp-cron.borg): record shape,
+The normative specifications are [`pp-cron.borg`](pp-cron.borg) (record shape,
 policies, executor, outbox, heartbeat, and the falsifiable acceptance gates
-(A1–A11) that `test_spec.ml` and `test_acceptance.ml` pin.
+A1–A11 pinned by `test_spec.ml` and `test_acceptance.ml`) and
+[`analytics.borg`](analytics.borg) (`task-surface` analytics).
 
 ## Layout
 
 | Path | Role |
 | --- | --- |
-| `spec.ml` | Job and run record definitions, cron expression and `.sexp` grammar, validation (unknown keys and unknown values are refused) |
+| `spec.ml` | Job and run record definitions, cron expression and `.sexp` grammar, validation (unknown keys, unknown values, and non-`0600` env files are refused) |
 | `policies.ml` | `overlap` (skip/queue/kill), `on-miss` (skip/once/all), `retry`; auto-disable is refused |
-| `envfile.ml` | Per-job `KEY=VALUE` env files, mode `0600`, no shell expansion |
+| `envfile.ml` | Per-job `KEY=VALUE` env file parser and `child_env` builder, no shell expansion |
 | `sched.ml` | Next-occurrence computation with explicit timezone and DST rule; monotonic min-heap |
 | `exec.ml` | fork/exec in a fresh process group, deadline, group kill, bounded log tail |
 | `daemon.ml` | The `run` loop: replay, dispatch, crash finalization, SIGHUP reload, local retention |
@@ -51,10 +52,10 @@ refusal — fail closed means keep executing the last known-good set.
 ```lisp
 (job "acme-renew"
   (schedule "17 3 * * *")
-  (tz "UTC")                  ; default; a job that wants local time says so
+  (tz "UTC")                  ; required (e.g. "UTC" or IANA zone)
   (cmd "/usr/local/bin/acme-client" "-n" "pricklypear.club")
   (timeout 900)
-  (overlap skip)              ; skip | queue | kill
+  (overlap skip)              ; skip | queue | kill <seconds>
   (on-miss once)              ; skip | once | all
   (retry 2 300)               ; attempts, delay seconds
   (heartbeat 93600)           ; expected max gap; must be >= the schedule cadence
@@ -70,7 +71,7 @@ Secrets never live here. A job names an `(env-from ...)` file that must be
 pp-cron check [<jobs-dir>...]        validate job files; nonzero on any error
 pp-cron run [--jobs DIR] [--state DIR] [--box ID] [--fire-now JOB]
              [--central URL] [--token-file FILE] [--retention-days N]
-pp-cron status [--state DIR]         the loopback status surface
+pp-cron status [--state DIR]         read local daemon/shipper status from state dir (0 alive, 1 stopped)
 pp-cron ship [--state DIR] [--box ID] [--central URL] [--token-file FILE] [--once]
 pp-cron serve [--env-file FILE] [--apply-schema]
 pp-cron task-surface [--lane cards|borg|all] ... [--out FILE] [--ship]
@@ -79,9 +80,11 @@ pp-cron ingest <store-dir> <record-file>...   offline ingest into a store
 pp-cron verify <store-dir>
 ```
 
-Defaults: jobs from `/etc/pp-cron/jobs` (falling back to
-`$SUNDIAL_STATE_ROOT/jobs`), state from `$SUNDIAL_STATE_ROOT`, else
-`~/.local/share/sundial`. `SUNDIAL_CENTRAL_URL`, `SUNDIAL_TOKEN_FILE`, and
+Defaults: state from `--state`, else `$SUNDIAL_STATE_ROOT`, else
+`~/.local/share/sundial`. For `pp-cron run`, `--state` / `SUNDIAL_STATE_ROOT`
+prefers `<state>/jobs` over `/etc/pp-cron/jobs` (falling back when neither is
+set and `/etc/pp-cron/jobs` is absent); `pp-cron check` with no args defaults
+to `/etc/pp-cron/jobs`. `SUNDIAL_CENTRAL_URL`, `SUNDIAL_TOKEN_FILE`, and
 `SUNDIAL_RETENTION_DAYS` mirror the flags.
 
 Local state is plain files under the state dir: `runs/` (tamper-evident run
@@ -91,10 +94,14 @@ prunes `runs/` and never touches `outbox/`.
 
 ## HTTP routes (`pp-cron serve`)
 
-UTF-8 JSON out, `Content-Length` always set, `Cache-Control: no-store`,
-request bodies never logged, exception text never in a response. Writers
-authenticate with `Authorization: Bearer`; a box token may write rows for its
-own `box` only, and a mismatch is refused whole with `403`.
+UTF-8 JSON out, `Content-Length` always set, `Cache-Control: no-store` on
+operational endpoints (while `/api/public/factory` and `/api/logs/public/factory`
+send `Cache-Control: public, max-age=<ttl>` and `Access-Control-Allow-Origin: *`
+when `OBSERVABILITY_PUBLIC_FACTORY_CACHE_SECONDS > 0`), request bodies never
+logged, exception text never in a response. All routes except `/healthz`,
+`/api/healthz`, and `/api/public/factory` (plus `/api/logs/public/factory`)
+require `Authorization: Bearer`; a box token is confined to its own `box` on
+both writes and reads, and any mismatch is refused whole with `403`.
 
 | Route | Purpose |
 | --- | --- |
@@ -102,7 +109,7 @@ own `box` only, and a mismatch is refused whole with `403`.
 | `POST /api/logs` | Log ingest |
 | `POST /api/sessions` | Session ingest |
 | `GET`/`POST /api/cron/runs` | Run records: ingest (idempotent by `(box, run_id)`; a superseding payload wins on `received_at`) and read back |
-| `GET`/`POST /api/cron/jobs` | Job summaries: upsert and read |
+| `GET`/`POST /api/cron/jobs` | Schedule snapshots: replace a box's declared job set (`POST`) or read declared jobs (`GET`) |
 | `POST /api/cron/heartbeat` | Box heartbeat ingest (a gap is the verdict) |
 | `GET /api/cron/summary` | Fleet rollup |
 | `POST /api/cron/maintenance` | Retention prune for runs and heartbeats (admin only) |
@@ -132,9 +139,9 @@ to that name; card a88d99). Tests are plain executables plus `alcotest`:
   acceptance gates A3, A5, A6, A7, A8, A9, A11
 * `test_acceptance.ml`, `test_open_questions.ml`, `test_identity.ml` — the
   borg book is pinned: weakening a gate or deleting an open question fails
-* `test_wire.ml`, `test_obs_ship.ml` — shipping and ingest (A1, A2, A4, A10)
+* `test_wire.ml`, `test_obs_ship.ml` — wire JSON/timestamp codecs and outbox shipping (A9, batching, backoff, E2E)
 * `test_obs_config.ml`, `test_obs_db.ml`, `test_obs_server.ml`,
-  `test_task_surface.ml` — the central node
+  `test_task_surface.ml` — the central node (including A4 idempotent upsert and A10 box confinement)
 
 Two suites are opt-in against a live service and skip by default:
 `SUNDIAL_OBS_DB_PG_URL` (real PostgreSQL pass) and `SUNDIAL_OBS_SHIP_E2E=1`

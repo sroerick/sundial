@@ -897,7 +897,7 @@
 
  (section readme
   (doc "Public sundial/README.md documenting Sundial (pp-cron scheduler daemon, outbox shipper, and central observability HTTP server).")
-  (status planned)
+  (status verified)
   (execution
    (scope m1)
    (kind code))

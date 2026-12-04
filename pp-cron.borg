@@ -298,8 +298,8 @@
        |))))
 
  (section store
-  (doc "/var/db/pp-cron/runs.db: SQLite is the source of truth, and a run row commits with its outbox row")
-  (status planned)
+  (doc "Flat-file state dir: tamper-evident .run files in runs/, outbox/, dead_letter/, and atomic state snapshots")
+  (status verified)
   (execution
    (scope m1)
    (kind code))
@@ -307,44 +307,42 @@
    (test "Spec section sundial/pp-cron.borg#store is implemented and verified; project gate (dune runtest --root=sundial) passes."))
   (details
    (doc (|
-        SQLite, WAL mode, synchronous=NORMAL, one writer (the daemon). The
-        local schema is PRIVATE to the daemon and versioned with user_version
-        - it is not the wire format. The wire format is the record in
-        section run-record, serialized explicitly, so a local migration
-        never becomes an ingest break.
+        Owner decision (2026-12-04): amended from SQLite WAL (runs.db) to
+        match the shipped zero-dependency flat-file store in
+        sundial/daemon.ml and sundial/shipper.ml (no sqlite3 dependency).
 
-          runs (run_id text PRIMARY KEY, box, job, occurrence real,
-                started real, finished real NULL, exit_code int NULL,
-                signal int NULL, verdict text, failure_class text NULL,
-                attempt int, log_tail text, log_bytes int NULL,
-                running int NOT NULL DEFAULT 0)
-          outbox (run_id text PRIMARY KEY, payload text NOT NULL,
-                  created_at real, attempts int DEFAULT 0)
-          heartbeats (id integer PRIMARY KEY AUTOINCREMENT, ts real,
-                      jobs_loaded int, pending_outbox int, in_flight int)
-          dead_letter (run_id text PRIMARY KEY, payload text, reason text,
-                       at real)
-          meta (k text PRIMARY KEY, v text)
+        One writer (the daemon) owns plain files under the state directory
+        (--state, else $SUNDIAL_STATE_ROOT, else ~/.local/share/sundial):
 
-        Transaction law: a terminal run row and its outbox row commit in
-        ONE transaction. A run row without a matching outbox row is
-        unshippable and invisible, which is precisely the class of failure
-        this design exists to eliminate. This is the one idea worth taking
-        from DBOS (its transact pattern: state change and its queued
-        effect in one commit).
+          runs/               tamper-evident .run records (local truth)
+          outbox/             unsent .run copies awaiting batch ship
+          dead_letter/        quarantined .run payloads (three 4xx or bad payload)
+          spool/              bounded child stdout/stderr logs
+          running.sexp        currently executing children (overlap + crash forensics)
+          last-fired.sexp     last scheduled fire timestamps
+          status.json         daemon status snapshot
+          heartbeat.json      latest box heartbeat snapshot
+          jobs-snapshot.json  declared job set sent to central
+          pid, box-id         daemon pidfile and stable box identity
 
-        Shipping law: unsent outbox rows are NEVER pruned. Retention prunes
-        terminal runs older than N days (default 30) subject to a size
-        cap, and heartbeats older than M days (default 90, they are tiny).
-        A row whose payload could not be delivered lives in dead_letter
-        with a reason and is surfaced in `pp-cron status`; it is dropped
-        only by an explicit human command.
+        Atomicity law: every state file is written to <path>.tmp and
+        moved into place with atomic rename (write_atomic). When a child
+        finishes, its terminal tamper-evident .run record is written to
+        runs/ and queued into outbox/ together before running.sexp is
+        cleared. The local layout is private to the daemon; the wire
+        format in section run-record is serialized explicitly.
 
-        A `running` row exists while a child is alive so that overlap
-        checks and crash forensics both have local truth. Running rows are
-        not shipped (they would churn); a daemon that dies mid-run leaves
-        the row, and the next start marks it interrupted (verdict failed,
-        failure_class daemon-restart) rather than pretending it finished.
+        Shipping law: unsent outbox/ files are NEVER pruned. Retention
+        (SUNDIAL_RETENTION_DAYS, default 30) prunes old terminal files
+        under runs/ only. A payload that fails with repeated 4xx is moved
+        to dead_letter/ with its reason, surfaced by `pp-cron status`,
+        and dropped only by an explicit human action.
+
+        In-flight tracking: running.sexp records each live child while it
+        runs so overlap checks and crash forensics both have local truth.
+        Running entries are not shipped; if the daemon dies mid-run, the
+        next startup marks interrupted entries failed (failure_class
+        daemon-restart) rather than pretending they finished.
        |))))
 
  (section outbox
@@ -468,7 +466,7 @@
 
   (subsection not-claims
    (doc "Cron runs are not claims and not tree rows")
-   (status planned)
+   (status verified)
    (execution
     (scope m1)
     (kind code))
@@ -494,7 +492,7 @@
 
   (subsection not-runs
    (doc "Not the interpreter runs table either")
-   (status planned)
+   (status verified)
    (execution
     (scope m1)
     (kind code))

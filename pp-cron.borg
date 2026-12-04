@@ -18,7 +18,7 @@
 
  (section law-local-execution
   (doc "No firing depends on anything off-box, ever")
-  (status planned)
+  (status verified)
   (execution
    (scope m1)
    (kind code))
@@ -514,7 +514,7 @@
 
   (subsection schema
    (doc "migrations/0018-cron-runs.sql: idempotent DDL, self-registering, as 0001-0017 do it")
-   (status planned)
+   (status verified)
    (execution
     (scope m1)
     (kind code))

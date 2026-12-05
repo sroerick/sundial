@@ -1,0 +1,32 @@
+# systemd service unit for pp-cron on Linux hosts.
+# Spec: sundial/pp-cron.borg#deployment
+#
+# Install:
+#   install -m 0644 sundial/deploy/pp-cron.service /etc/systemd/system/pp-cron.service
+#   systemctl daemon-reload
+#   systemctl enable --now pp-cron.service
+
+[Unit]
+Description=Sundial pp-cron local scheduler daemon
+Documentation=file:///usr/local/share/doc/pp-cron/README.md
+After=local-fs.target
+
+[Service]
+Type=simple
+User=_ppcron
+Group=_ppcron
+ExecStartPre=/usr/local/bin/pp-cron.exe check /etc/pp-cron/jobs
+ExecStart=/usr/local/bin/pp-cron.exe run --jobs /etc/pp-cron/jobs --state /var/db/pp-cron --log-file /var/log/pp-cron/pp-cron.log --require-unprivileged
+ExecReload=/bin/sh -c '/usr/local/bin/pp-cron.exe check /etc/pp-cron/jobs && kill -HUP $MAINPID'
+Restart=on-failure
+RestartSec=5
+KillMode=mixed
+TimeoutStopSec=15
+UMask=0027
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=true
+ReadWritePaths=/var/db/pp-cron /var/log/pp-cron
+
+[Install]
+WantedBy=multi-user.target

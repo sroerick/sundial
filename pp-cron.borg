@@ -12,7 +12,7 @@
     section ingest as the half meant to be lifted into tuna's borg/ next
     to trace.borg and journal.borg if the operator wants it there.|) *)
  (doc "pp-cron: an agent-first cron for the fleet. Schedule, execute, and record every firing on the box; ship the record to one central; treat the absence of a record as data. The agent lives at the triage end, never in the execution path.")
- (status planned)
+ (status implemented)
  (convention ocaml-dune)
  (no-inline)
 
@@ -632,7 +632,7 @@
 
   (subsection lens
    (doc "PP sees cron_runs read-only through the lens; it is not a sync participant")
-   (status planned)
+   (status implemented)
    (execution
     (scope m1)
     (kind code))
@@ -680,7 +680,7 @@
 
  (section deployment
   (doc "rc.d, unprivileged by default, named-command privilege escalation")
-  (status planned)
+  (status implemented)
   (execution
    (scope m1)
    (kind code))

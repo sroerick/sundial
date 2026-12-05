@@ -115,7 +115,11 @@ let test_snapshot_reload () =
       max_ticks = None;
       central = None;
       token_file = None;
-      retention_days = 30 }
+      retention_days = 30;
+      log_file = None;
+      doas_conf = None;
+      daemon_user = Deploy.default_daemon_user;
+      require_unprivileged = false }
   in
   let state =
     Daemon.make_state ~cfg ~now ~jobs ~ordered ~last_fired:(Hashtbl.create 17)

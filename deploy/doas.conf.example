@@ -1,0 +1,16 @@
+# Reviewed named-command /etc/doas.conf rules for _ppcron (OpenBSD).
+# Spec: sundial/pp-cron.borg#deployment
+#
+# SECURITY LAW:
+#   Never grant a general doas rule (without `cmd <absolute-path>`) or a
+#   shell (/bin/sh, /bin/ksh, /usr/bin/env, /usr/bin/doas) to _ppcron.
+#   `pp-cron check --doas-conf /etc/doas.conf` and `pp-cron run` refuse
+#   any wildcard rule for _ppcron and refuse any privileged job whose
+#   named command is not explicitly permitted here.
+#
+# Validate before installing with:
+#   doas -C /etc/doas.conf
+#   pp-cron.exe check --doas-conf /etc/doas.conf /etc/pp-cron/jobs
+
+# Example reviewed rule for a daily TLS certificate renewal job:
+permit nopass _ppcron as root cmd /usr/local/bin/acme-client args -n pricklypear.club

@@ -62,9 +62,14 @@
  (libraries outbox spec wire heartbeat http_client yojson eio eio.unix eio_main unix))
 
 (library
+ (name deploy)
+ (modules deploy)
+ (libraries spec unix))
+
+(library
  (name daemon)
  (modules daemon)
- (libraries spec policies envfile sched exec heartbeat wire yojson outbox unix))
+ (libraries spec policies envfile sched exec heartbeat wire yojson outbox deploy unix))
 
 (library
  (name obs_config)
@@ -75,17 +80,23 @@
  (name obs_db)
  (modules obs_db)
  (libraries wire spec heartbeat sched pg_wire yojson unix))
+
+(library
+ (name lens)
+ (modules lens)
+ (libraries spec wire obs_db yojson digestif.ocaml unix))
+
 (library
  (name server)
  (modules server)
- (libraries obs_config obs_db wire pg_wire task_surface eio eio.unix eio_main
+ (libraries obs_config obs_db wire pg_wire task_surface lens eio eio.unix eio_main
    httpun httpun-eio gluten-eio bigstringaf yojson unix))
 
 (executable
  (name pp_cron)
  (modules pp_cron)
- (libraries spec daemon shipper server obs_config obs_db pg_wire task_surface
-   yojson unix))
+ (libraries spec deploy daemon shipper server obs_config obs_db pg_wire task_surface
+   lens yojson unix))
 
 (test
  (name test_spec)
@@ -135,13 +146,33 @@
 (test
  (name test_obs_ship)
  (modules test_obs_ship)
- (libraries shipper daemon spec outbox wire heartbeat yojson eio eio.unix eio_main
+ (libraries shipper daemon deploy spec outbox wire heartbeat yojson eio eio.unix eio_main
    httpun httpun-eio gluten-eio alcotest unix))
 
 (test
  (name test_task_surface)
  (modules test_task_surface)
  (libraries task_surface yojson unix alcotest))
+
+(test
+ (name test_deployment)
+ (modules test_deployment)
+ (libraries spec deploy daemon unix alcotest)
+ (deps
+  pp_cron.exe
+  pp-cron.borg
+  deploy/rc.d/ppcron
+  deploy/newsyslog.conf
+  deploy/doas.conf.example
+  deploy/login.conf.example
+  deploy/pp-cron.service
+  deploy/install-openbsd.sh))
+
+(test
+ (name test_lens)
+ (modules test_lens)
+ (libraries lens server obs_config obs_db wire spec yojson unix eio eio.unix eio_main alcotest)
+ (deps pp_cron.exe dune pp-cron.borg))
 
 ; card a88d99 asks for the daemon-side binary to be named pp-cron.exe.
 (rule

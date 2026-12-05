@@ -35,6 +35,7 @@ type job = {
   ok_codes : int list;            (* exit codes that mean success besides 0 *)
   heartbeat : float;              (* expected max gap, seconds *)
   tags : string list;
+  as_root : bool;                 (* requires explicit named-command doas rule *)
 }
 
 (* The identity of a firing, minted before the child is started. *)
@@ -402,7 +403,7 @@ let parse_job ~file (s : sexp) : job =
   let sched = ref None and tz = ref None and cmd = ref None and env = ref None in
   let timeout = ref None and overlap = ref None and on_miss = ref None in
   let retry = ref None and heartbeat = ref None and tags = ref [] in
-  let ok_codes = ref [] in
+  let ok_codes = ref [] and as_root = ref false and as_root_line = ref job_line in
   let hb_line = ref job_line in
   List.iter
     (fun form ->
@@ -483,6 +484,12 @@ let parse_job ~file (s : sexp) : job =
             match args with
             | [ List (items, _) ] -> tags := List.map (atom_of ~file) items
             | _ -> refuse file kl "tags: expected a list of strings")
+          | "as-root" -> (
+            as_root_line := kl;
+            match args with
+            | [ Atom ("true", _) ] -> as_root := true
+            | [ Atom ("false", _) ] -> as_root := false
+            | _ -> refuse file kl "as-root: expected true | false")
           | _ -> refuse file kl "unknown key %S (refused, never ignored)" k)
        | List ([], l) -> refuse file l "empty form"
        | List (List (_, _) :: _, l) ->
@@ -500,6 +507,14 @@ let parse_job ~file (s : sexp) : job =
   let timeout = need "timeout" timeout in
   let heartbeat = need "heartbeat" heartbeat in
   if cmd = [] then refuse file job_line "cmd: expected at least one argument";
+  if !as_root then (
+    match cmd with
+    | prog :: _ when String.length prog > 0 && prog.[0] = '/' -> ()
+    | prog :: _ ->
+      refuse file !as_root_line
+        "as-root job cmd %S must be an absolute path (named command required)"
+        prog
+    | [] -> ());
   if timeout <= 0. then refuse file job_line "timeout: must be > 0 seconds";
   if heartbeat <= 0. then refuse file job_line "heartbeat: must be > 0 seconds";
   (match cadence_seconds (parse_cron ~file ~line:sched_line schedule) with
@@ -520,7 +535,8 @@ let parse_job ~file (s : sexp) : job =
     retry = !retry;
       ok_codes = !ok_codes;
     heartbeat;
-    tags = !tags }
+    tags = !tags;
+    as_root = !as_root }
 
 (* ------------------------------------------------------------------ *)
 (* The jobs directory: check, then fail-closed load                    *)

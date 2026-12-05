@@ -38,6 +38,8 @@ A1–A11 pinned by `test_spec.ml` and `test_acceptance.ml`) and
 | `obs_db.ml`, `pg_wire.ml` | Postgres store, upsert semantics, retention maintenance |
 | `server.ml` | The HTTP node behind `pp-cron serve` |
 | `task_surface.ml` | Ledger/borg/audit sources behind `/api/task-surface` |
+| `lens.ml` | Read-only PP prim projection (`sundial.lens/1`) over `cron_runs` (`GET /api/cron/lens` and `pp-cron lens`) |
+| `deploy.ml`, `deploy/` | OpenBSD `rc.d/ppcron`, `newsyslog.conf`, named-command `doas.conf` verifier, `login.conf`, Linux `systemd` unit, `user_version` store migration |
 | `triage.ml` | Escalation of persistent failure as a record, never a disable |
 | `pp_cron.ml` | The single subcommand table |
 | `jobs/*.sexp` | The declared jobs, validated in CI by `pp-cron check sundial/jobs` |
@@ -68,9 +70,13 @@ Secrets never live here. A job names an `(env-from ...)` file that must be
 ## Commands
 
 ```
-pp-cron check [<jobs-dir>...]        validate job files; nonzero on any error
+pp-cron check [--doas-conf FILE] [--daemon-user USER] [<jobs-dir>...]
+pp-cron deploy-check [--jobs DIR] [--env-dir DIR] [--token-file FILE] [--state DIR] [--doas-conf FILE]
+pp-cron lens [--store DIR] [--box BOX] [--job JOB] [--since TS] [--verdict V]
+             [--space SPACE] [--granularity run|day] [--limit N] [--out FILE] [--materialize DIR]
 pp-cron run [--jobs DIR] [--state DIR] [--box ID] [--fire-now JOB]
              [--central URL] [--token-file FILE] [--retention-days N]
+             [--log-file FILE] [--doas-conf FILE] [--require-unprivileged]
 pp-cron status [--state DIR]         read local daemon/shipper status from state dir (0 alive, 1 stopped)
 pp-cron ship [--state DIR] [--box ID] [--central URL] [--token-file FILE] [--once]
 pp-cron serve [--env-file FILE] [--apply-schema]
@@ -112,6 +118,7 @@ both writes and reads, and any mismatch is refused whole with `403`.
 | `GET`/`POST /api/cron/jobs` | Schedule snapshots: replace a box's declared job set (`POST`) or read declared jobs (`GET`) |
 | `POST /api/cron/heartbeat` | Box heartbeat ingest (a gap is the verdict) |
 | `GET /api/cron/summary` | Fleet rollup |
+| `GET /api/cron/lens` | Read-only PP prim projection (`sundial.lens/1`, `run` or `day` granularity; writes refused with `405`) |
 | `POST /api/cron/maintenance` | Retention prune for runs and heartbeats (admin only) |
 | `GET /api/task-surface` | Task/ledger surface assembled by `task_surface.ml` |
 | `GET /api/public/factory`, `/api/logs/public/factory` | Factory's public log view, cached (cache TTL configurable, `materialize-factory` writes it to a file) |

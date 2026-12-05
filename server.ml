@@ -380,6 +380,7 @@ type route =
   | Cron_jobs
   | Cron_heartbeat
   | Cron_summary
+  | Cron_lens
   | Cron_maintenance
   | Task_surface
   | Public_factory
@@ -392,6 +393,7 @@ let route_of_path = function
   | "/api/cron/jobs" -> Some Cron_jobs
   | "/api/cron/heartbeat" -> Some Cron_heartbeat
   | "/api/cron/summary" -> Some Cron_summary
+  | "/api/cron/lens" -> Some Cron_lens
   | "/api/cron/maintenance" -> Some Cron_maintenance
   | "/api/task-surface" -> Some Task_surface
   | "/api/public/factory" | "/api/logs/public/factory" -> Some Public_factory
@@ -401,7 +403,7 @@ let methods_of = function
   | Health -> [ "GET" ]
   | Logs | Sessions | Cron_heartbeat | Cron_maintenance -> [ "POST" ]
   | Cron_runs | Cron_jobs -> [ "GET"; "POST" ]
-  | Cron_summary -> [ "GET" ]
+  | Cron_summary | Cron_lens -> [ "GET" ]
   | Task_surface -> [ "GET" ]
   | Public_factory -> [ "GET" ]
 
@@ -554,6 +556,57 @@ let read_cron_summary t reqd principal query =
        [ ("ok", `Bool true);
          ("boxes", `List (List.map json_of_box_summary boxes)) ])
 
+let read_cron_lens t reqd principal query =
+  let box = confine principal (List.assoc_opt "box" query) in
+  let job = List.assoc_opt "job" query in
+  let since =
+    match List.assoc_opt "since" query with
+    | None -> None
+    | Some value -> (
+      match float_of_string_opt (String.trim value) with
+      | Some since -> Some since
+      | None -> raise (Bad_request "since must be a number"))
+  in
+  let verdict =
+    match List.assoc_opt "verdict" query with
+    | None -> None
+    | Some value -> (
+      match value with
+      | "ok" | "failed" | "timeout" | "missing" ->
+        Some (Obs_db.verdict_of_string value)
+      | _ -> raise (Bad_request "verdict must be ok, failed, timeout or missing"))
+  in
+  let limit =
+    match List.assoc_opt "limit" query with
+    | None -> Obs_db.default_limit
+    | Some value when String.trim value = "" -> Obs_db.default_limit
+    | Some value -> (
+      match int_of_string_opt (String.trim value) with
+      | Some limit when limit > 0 -> Obs_db.clamp_limit limit
+      | _ -> raise (Bad_request "limit must be a positive integer"))
+  in
+  let space =
+    match List.assoc_opt "space" query with
+    | None -> Lens.default_space
+    | Some raw -> (
+      match Lens.validate_space raw with
+      | Ok s -> s
+      | Error msg -> raise (Bad_request msg))
+  in
+  let granularity =
+    match List.assoc_opt "granularity" query with
+    | None -> Lens.Run
+    | Some raw -> (
+      match Lens.granularity_of_string raw with
+      | Ok g -> g
+      | Error msg -> raise (Bad_request msg))
+  in
+  let rows =
+    t.backend.Obs_db.list_cron_runs ?box ?job ?since ?verdict ~limit ()
+  in
+  let projection = Lens.project_runs ~space ~granularity rows in
+  send_json reqd 200 (Lens.to_json projection)
+
 (* ------------------------------------------------------------------ *)
 (* Dispatch                                                            *)
 (* ------------------------------------------------------------------ *)
@@ -604,6 +657,9 @@ let dispatch t ~clock reqd meth target headers = function
     else write_cron_jobs t ~clock reqd principal headers
     | Cron_summary ->
       read_cron_summary t reqd (principal_or_unauthorized t headers)
+        (query_of_target target)
+    | Cron_lens ->
+      read_cron_lens t reqd (principal_or_unauthorized t headers)
         (query_of_target target)
     | Task_surface ->
       read_task_surface t reqd (principal_or_unauthorized t headers)

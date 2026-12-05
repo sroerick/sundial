@@ -5,11 +5,19 @@
    than another arm of a growing match. *)
 
 let usage =
-  "usage: pp-cron check [<jobs-dir>...]\n\
+  "usage: pp-cron check [--doas-conf FILE] [--daemon-user USER] [<jobs-dir>...]\n\
+  \       pp-cron deploy-check [--jobs DIR] [--env-dir DIR] [--token-file FILE]\n\
+  \                            [--state DIR] [--doas-conf FILE] [--daemon-user USER]\n\
   \       pp-cron ingest <store-dir> <record-file>...\n\
   \       pp-cron verify <store-dir>\n\
+  \       pp-cron lens [--store DIR] [--box BOX] [--job JOB] [--since TS]\n\
+  \                    [--verdict ok|failed|timeout|missing] [--space SPACE]\n\
+  \                    [--granularity run|day] [--limit N] [--out FILE]\n\
+  \                    [--materialize DIR]\n\
   \       pp-cron run [--jobs DIR] [--state DIR] [--box ID] [--fire-now JOB]\n\
   \                   [--central URL] [--token-file FILE] [--retention-days N]\n\
+  \                   [--log-file FILE] [--doas-conf FILE] [--daemon-user USER]\n\
+  \                   [--require-unprivileged]\n\
 \       pp-cron status [--state DIR]
 \       pp-cron task-surface [--lane cards|borg|all] [--state S] [--project P]
 \                           [--borg-dir DIR] [--ledger FILE] [--audit-dir DIR]
@@ -61,6 +69,8 @@ let parse_run_args args =
   let fire_now = ref [] in
   let central = ref None and token_file = ref None in
   let retention_days = ref (env_int "SUNDIAL_RETENTION_DAYS" 30) in
+  let log_file = ref None and doas_conf = ref None in
+  let daemon_user = ref None and require_unprivileged = ref false in
   let rec go = function
     | [] -> Ok ()
     | "--jobs" :: d :: rest ->
@@ -80,6 +90,18 @@ let parse_run_args args =
       go rest
     | "--token-file" :: f :: rest ->
       token_file := Some f;
+      go rest
+    | "--log-file" :: f :: rest ->
+      log_file := Some f;
+      go rest
+    | "--doas-conf" :: f :: rest ->
+      doas_conf := Some f;
+      go rest
+    | "--daemon-user" :: u :: rest ->
+      daemon_user := Some u;
+      go rest
+    | "--require-unprivileged" :: rest ->
+      require_unprivileged := true;
       go rest
     | "--retention-days" :: n :: rest -> (
       match int_of_string_opt n with
@@ -102,6 +124,13 @@ let parse_run_args args =
     in
     let central = first_some !central (trimmed_env "SUNDIAL_CENTRAL_URL") in
     let token_file = first_some !token_file (trimmed_env "SUNDIAL_TOKEN_FILE") in
+    let log_file = first_some !log_file (trimmed_env "SUNDIAL_LOG_FILE") in
+    let doas_conf = first_some !doas_conf (trimmed_env "SUNDIAL_DOAS_CONF") in
+    let daemon_user =
+      Option.value
+        (first_some !daemon_user (trimmed_env "SUNDIAL_DAEMON_USER"))
+        ~default:Deploy.default_daemon_user
+    in
     if Option.is_some central && Option.is_none token_file then
       Error
         "pp-cron run: --token-file (or SUNDIAL_TOKEN_FILE) is required with \
@@ -115,7 +144,11 @@ let parse_run_args args =
           max_ticks = None;
           central;
           token_file;
-          retention_days = !retention_days }
+          retention_days = !retention_days;
+          log_file;
+          doas_conf;
+          daemon_user;
+          require_unprivileged = !require_unprivileged }
 
 let parse_status_args = function
   | [] -> Ok (default_state_dir ())
@@ -192,18 +225,231 @@ let parse_ship_args args =
 (* Commands                                                            *)
 (* ------------------------------------------------------------------ *)
 
+let parse_check_args args =
+  let doas_conf = ref None and daemon_user = ref Deploy.default_daemon_user in
+  let dirs = ref [] in
+  let rec go = function
+    | [] -> Ok (!doas_conf, !daemon_user, List.rev !dirs)
+    | "--doas-conf" :: f :: rest ->
+      doas_conf := Some f;
+      go rest
+    | "--daemon-user" :: u :: rest ->
+      daemon_user := u;
+      go rest
+    | flag :: _ when String.length flag > 0 && flag.[0] = '-' ->
+      Error ("pp-cron check: unknown or incomplete option " ^ flag)
+    | dir :: rest ->
+      dirs := dir :: !dirs;
+      go rest
+  in
+  go args
+
 let cmd_check rest =
-  let dirs = match rest with [] -> [ "/etc/pp-cron/jobs" ] | l -> l in
-  let bad = ref false in
-  List.iter
-    (fun dir ->
-      match Spec.check_dir dir with
-      | Ok jobs -> Printf.printf "%s: %d job(s) ok\n" dir (List.length jobs)
-      | Error errs ->
-        bad := true;
-        List.iter (fun e -> prerr_endline ("pp-cron: " ^ e)) errs)
-    dirs;
-  if !bad then 1 else 0
+  match parse_check_args rest with
+  | Error m ->
+    prerr_endline m;
+    2
+  | Ok (doas_conf, daemon_user, dirs) ->
+    let dirs = match dirs with [] -> [ "/etc/pp-cron/jobs" ] | l -> l in
+    let bad = ref false in
+    List.iter
+      (fun dir ->
+         match Spec.check_dir dir with
+         | Error errs ->
+           bad := true;
+           List.iter (fun e -> prerr_endline ("pp-cron: " ^ e)) errs
+         | Ok jobs ->
+           let doas_res =
+             match doas_conf with
+             | Some path ->
+               Deploy.verify_jobs_against_doas ~daemon_user ~doas_conf:path
+                 ~require_file:true jobs
+             | None ->
+               Deploy.verify_jobs_against_doas ~daemon_user ~require_file:false
+                 jobs
+           in
+           match doas_res with
+           | Ok () -> Printf.printf "%s: %d job(s) ok\n" dir (List.length jobs)
+           | Error errs ->
+             bad := true;
+             List.iter (fun e -> prerr_endline ("pp-cron: " ^ e)) errs)
+      dirs;
+    if !bad then 1 else 0
+
+let parse_deploy_check_args args =
+  let jobs_dir = ref None and env_dir = ref None and token_file = ref None in
+  let state_dir = ref None and doas_conf = ref None in
+  let daemon_user = ref Deploy.default_daemon_user in
+  let rec go = function
+    | [] ->
+      Ok
+        ( !jobs_dir,
+          !env_dir,
+          !token_file,
+          !state_dir,
+          !doas_conf,
+          !daemon_user )
+    | "--jobs" :: d :: rest ->
+      jobs_dir := Some d;
+      go rest
+    | "--env-dir" :: d :: rest ->
+      env_dir := Some d;
+      go rest
+    | "--token-file" :: f :: rest ->
+      token_file := Some f;
+      go rest
+    | "--state" :: d :: rest ->
+      state_dir := Some d;
+      go rest
+    | "--doas-conf" :: f :: rest ->
+      doas_conf := Some f;
+      go rest
+    | "--daemon-user" :: u :: rest ->
+      daemon_user := u;
+      go rest
+    | flag :: _ ->
+      Error ("pp-cron deploy-check: unknown or incomplete option " ^ flag)
+  in
+  go args
+
+let cmd_deploy_check rest =
+  match parse_deploy_check_args rest with
+  | Error m ->
+    prerr_endline m;
+    2
+  | Ok (jobs_dir, env_dir, token_file, state_dir, doas_conf, daemon_user) -> (
+    let jobs_dir =
+      match (jobs_dir, env_dir, token_file, state_dir, doas_conf) with
+      | None, None, None, None, None -> Some Deploy.default_jobs_dir
+      | _ -> jobs_dir
+    in
+    match
+      Deploy.check_layout ~daemon_user ?jobs_dir ?env_dir ?token_file ?state_dir
+        ?doas_conf ()
+    with
+    | Ok () ->
+      print_endline "pp-cron deploy-check: ok";
+      0
+    | Error errs ->
+      List.iter (fun e -> prerr_endline ("pp-cron deploy-check: " ^ e)) errs;
+      1)
+
+let parse_lens_args args =
+  let store = ref None and box = ref None and job = ref None in
+  let since = ref None and verdict = ref None in
+  let space = ref Lens.default_space and granularity = ref Lens.Run in
+  let limit = ref Obs_db.default_limit in
+  let out = ref None and materialize = ref None in
+  let rec go = function
+    | [] -> Ok ()
+    | "--store" :: d :: rest ->
+      store := Some d;
+      go rest
+    | "--box" :: b :: rest ->
+      box := Some b;
+      go rest
+    | "--job" :: j :: rest ->
+      job := Some j;
+      go rest
+    | "--since" :: s :: rest -> (
+      match float_of_string_opt (String.trim s) with
+      | Some v when Float.is_finite v ->
+        since := Some v;
+        go rest
+      | _ -> Error "pp-cron lens: --since must be a finite Unix timestamp")
+    | "--verdict" :: v :: rest -> (
+      match v with
+      | "ok" | "failed" | "timeout" | "missing" ->
+        verdict := Some (Obs_db.verdict_of_string v);
+        go rest
+      | _ ->
+        Error "pp-cron lens: --verdict must be ok, failed, timeout or missing")
+    | "--space" :: raw :: rest -> (
+      match Lens.validate_space raw with
+      | Ok s ->
+        space := s;
+        go rest
+      | Error msg -> Error ("pp-cron lens: " ^ msg))
+    | "--granularity" :: raw :: rest -> (
+      match Lens.granularity_of_string raw with
+      | Ok g ->
+        granularity := g;
+        go rest
+      | Error msg -> Error ("pp-cron lens: " ^ msg))
+    | "--limit" :: raw :: rest -> (
+      match int_of_string_opt (String.trim raw) with
+      | Some n when n > 0 ->
+        limit := Obs_db.clamp_limit n;
+        go rest
+      | _ -> Error "pp-cron lens: --limit must be a positive integer")
+    | "--out" :: p :: rest ->
+      out := Some p;
+      go rest
+    | "--materialize" :: d :: rest ->
+      materialize := Some d;
+      go rest
+    | flag :: _ -> Error ("pp-cron lens: unknown or incomplete option " ^ flag)
+  in
+  match go args with
+  | Error m -> Error m
+  | Ok () ->
+    let store_dir = Option.value !store ~default:(default_state_dir ()) in
+    Ok
+      ( store_dir,
+        !box,
+        !job,
+        !since,
+        !verdict,
+        !space,
+        !granularity,
+        !limit,
+        !out,
+        !materialize )
+
+let cmd_lens rest =
+  match parse_lens_args rest with
+  | Error m ->
+    prerr_endline m;
+    2
+  | Ok
+      ( store_dir,
+        box,
+        job,
+        since,
+        verdict,
+        space,
+        granularity,
+        limit,
+        out,
+        materialize ) -> (
+    match
+      Lens.load_store_runs ?box ?job ?since ?verdict ~limit store_dir
+    with
+    | Error errs ->
+      List.iter (fun e -> prerr_endline ("pp-cron lens: " ^ e)) errs;
+      1
+    | Ok rows ->
+      let proj = Lens.project_runs ~space ~granularity rows in
+      let json = Lens.to_json proj in
+      (match materialize with
+       | Some root ->
+         let files = Lens.materialize_readonly ~root proj in
+         Printf.printf "materialized %d read-only lens file(s) in %s\n"
+           (List.length files) root
+       | None -> ());
+      (match out with
+       | Some path ->
+         let oc = open_out_bin path in
+         Fun.protect
+           ~finally:(fun () -> close_out_noerr oc)
+           (fun () ->
+              output_string oc (Yojson.Safe.pretty_to_string json);
+              output_char oc '\n');
+         Printf.printf "wrote %s\n" path
+       | None ->
+         if Option.is_none materialize then
+           print_endline (Yojson.Safe.pretty_to_string json));
+      0)
 
 let cmd_ingest = function
   | [] ->
@@ -453,8 +699,10 @@ let cmd_materialize_factory rest =
 
 let commands : (string * (string list -> int)) list =
   [ ("check", cmd_check);
+    ("deploy-check", cmd_deploy_check);
     ("ingest", cmd_ingest);
     ("verify", cmd_verify);
+    ("lens", cmd_lens);
     ("run", cmd_run);
     ("status", cmd_status);
     ("ship", cmd_ship);

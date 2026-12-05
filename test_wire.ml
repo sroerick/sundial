@@ -438,7 +438,8 @@ let () =
   let spec_job =
     { Spec.name = "j"; schedule = "*/5 * * * *"; tz = "UTC"; cmd = [ "true" ];
       env_file = None; timeout = 60.; overlap = `Skip; on_miss = `Skip;
-      retry = None; ok_codes = []; heartbeat = 300.; tags = [ "a" ] }
+      retry = None; ok_codes = []; heartbeat = 300.; tags = [ "a" ];
+      as_root = false }
   in
   let job = Wire.cron_job_of_spec spec_job in
   let encoded = Wire.encode_cron_jobs_request { Wire.box = "b"; jobs = [ job ] } in

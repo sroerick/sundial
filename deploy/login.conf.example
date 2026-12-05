@@ -1,0 +1,14 @@
+# /etc/login.conf snippet for the pp-cron daemon class on OpenBSD.
+# Spec: sundial/pp-cron.borg#deployment
+#
+# After adding this entry to /etc/login.conf, rebuild the database:
+#   cap_mkdb /etc/login.conf
+
+ppcron:\
+	:datasize-cur=256M:\
+	:datasize-max=512M:\
+	:openfiles-cur=256:\
+	:openfiles-max=512:\
+	:maxproc-cur=64:\
+	:maxproc-max=128:\
+	:tc=daemon:

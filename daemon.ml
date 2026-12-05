@@ -13,6 +13,10 @@ type config = {
   central : string option;          (* set -> supervise `pp-cron ship` *)
   token_file : string option;
   retention_days : int;             (* local runs/ retention, default 30 *)
+  log_file : string option;         (* optional log file reopened on SIGUSR1 *)
+  doas_conf : string option;        (* explicit doas.conf path for privileged jobs *)
+  daemon_user : string;             (* expected unprivileged user, default _ppcron *)
+  require_unprivileged : bool;      (* refuse euid 0 when true *)
 }
 
 type loaded_job = {
@@ -55,9 +59,46 @@ type state = {
   mutable last_prune : float;
 }
 
+let log_sink : out_channel option ref = ref None
+
+let close_log_file () =
+  match !log_sink with
+  | None -> ()
+  | Some oc ->
+    log_sink := None;
+    close_out_noerr oc
+
+let open_log_file path =
+  let parent = Filename.dirname path in
+  if parent <> "" && parent <> "." && not (Sys.file_exists parent) then (
+    let rec mk d =
+      if d <> "" && d <> "/" && d <> "." && not (Sys.file_exists d) then begin
+        mk (Filename.dirname d);
+        try Unix.mkdir d 0o750 with Unix.Unix_error (Unix.EEXIST, _, _) -> ()
+      end
+    in
+    mk parent);
+  let oc =
+    open_out_gen [ Open_wronly; Open_append; Open_creat; Open_binary ] 0o640 path
+  in
+  close_log_file ();
+  log_sink := Some oc
+
+let open_log_file_res path : (unit, string) result =
+  try
+    open_log_file path;
+    Ok ()
+  with
+  | Sys_error m -> Error (Printf.sprintf "cannot open log file %s: %s" path m)
+  | Unix.Unix_error (e, fn, arg) ->
+    Error
+      (Printf.sprintf "cannot open log file %s (%s %s: %s)" path fn arg
+         (Unix.error_message e))
+
 let log_msg msg =
   let tm = Unix.gmtime (Unix.gettimeofday ()) in
-  Printf.eprintf "%04d-%02d-%02dT%02d:%02d:%02dZ pp-cron: %s\n%!"
+  let oc = match !log_sink with Some c -> c | None -> stderr in
+  Printf.fprintf oc "%04d-%02d-%02dT%02d:%02d:%02dZ pp-cron: %s\n%!"
     (tm.Unix.tm_year + 1900) (tm.Unix.tm_mon + 1) tm.Unix.tm_mday
     tm.Unix.tm_hour tm.Unix.tm_min tm.Unix.tm_sec msg
 
@@ -141,27 +182,39 @@ let prune_local_runs ~state_dir ~now ~retention_days =
           | exception Unix.Unix_error _ -> pruned)
       0 names
 
-let load_job_table jobs_dir : (loaded_job list, string list) result =
+let load_job_table ?doas_conf ?(daemon_user = Deploy.default_daemon_user)
+    jobs_dir : (loaded_job list, string list) result =
   match Spec.check_dir jobs_dir with
   | Error errs -> Error errs
   | Ok jobs ->
-    let loaded = ref [] and errs = ref [] in
-    List.iter
-      (fun (job : Spec.job) ->
-         try
-           let cron = Spec.parse_cron ~file:job.name ~line:1 job.schedule in
-           let env_res =
-             match job.env_file with
-             | None -> Ok []
-             | Some path -> Envfile.load path
-           in
-           match env_res with
-           | Ok env -> loaded := { job; cron; env } :: !loaded
-           | Error e -> errs := e :: !errs
-         with Spec.Refused m -> errs := m :: !errs)
-      jobs;
-    if !errs <> [] then Error (List.rev !errs)
-    else Ok (List.rev !loaded)
+    let doas_res =
+      match doas_conf with
+      | Some path ->
+        Deploy.verify_jobs_against_doas ~daemon_user ~doas_conf:path
+          ~require_file:true jobs
+      | None ->
+        Deploy.verify_jobs_against_doas ~daemon_user ~require_file:false jobs
+    in
+    (match doas_res with
+     | Error errs -> Error errs
+     | Ok () ->
+       let loaded = ref [] and errs = ref [] in
+       List.iter
+         (fun (job : Spec.job) ->
+            try
+              let cron = Spec.parse_cron ~file:job.name ~line:1 job.schedule in
+              let env_res =
+                match job.env_file with
+                | None -> Ok []
+                | Some path -> Envfile.load path
+              in
+              match env_res with
+              | Ok env -> loaded := { job; cron; env } :: !loaded
+              | Error e -> errs := e :: !errs
+            with Spec.Refused m -> errs := m :: !errs)
+         jobs;
+       if !errs <> [] then Error (List.rev !errs)
+       else Ok (List.rev !loaded))
 
 let load_last_fired path =
   let tbl = Hashtbl.create 17 in
@@ -361,7 +414,7 @@ let dispatch_job ~now ~occurrence ~attempt ?run_id state entry =
     let running =
       Exec.spawn ~spool_dir:(spool_dir state.cfg.state_dir)
         ~ok_codes:entry.job.ok_codes ~env:(Some env) ~name
-        ~timeout:entry.job.timeout ~cmd:entry.job.cmd ()
+        ~timeout:entry.job.timeout ~cmd:(Deploy.effective_cmd entry.job) ()
     in
     Hashtbl.replace state.in_flight name { start; running };
     save_running state;
@@ -608,7 +661,10 @@ let step ~(now : float) (state : state) =
     write_status ~running_flag:true ~now state
 
 let reload_jobs ~now state =
-  match load_job_table state.cfg.jobs_dir with
+  match
+    load_job_table ?doas_conf:state.cfg.doas_conf
+      ~daemon_user:state.cfg.daemon_user state.cfg.jobs_dir
+  with
   | Error errs ->
     List.iter (fun e -> log_msg ("reload refused: " ^ e)) errs;
     log_msg
@@ -673,82 +729,148 @@ let make_state ~cfg ~now ~jobs ~ordered ~last_fired =
 
 (** Run the single-instance scheduler loop until SIGTERM/SIGINT or [max_ticks]. *)
 let run_daemon (cfg : config) : int =
-  mkdir_p cfg.state_dir;
-  mkdir_p (runs_dir cfg.state_dir);
-  mkdir_p (outbox_dir cfg.state_dir);
-  mkdir_p (spool_dir cfg.state_dir);
-  match resolve_box ~state_dir:cfg.state_dir ~explicit:cfg.box with
+  let unpriv_res =
+    if cfg.require_unprivileged then Deploy.check_unprivileged () else Ok ()
+  in
+  match unpriv_res with
   | Error m ->
     prerr_endline ("pp-cron: " ^ m);
     1
-  | Ok box -> (
-    let cfg = { cfg with box } in
-    match load_job_table cfg.jobs_dir with
-    | Error errs ->
-      List.iter (fun e -> prerr_endline ("pp-cron: " ^ e)) errs;
+  | Ok () ->
+    mkdir_p cfg.state_dir;
+    mkdir_p (runs_dir cfg.state_dir);
+    mkdir_p (outbox_dir cfg.state_dir);
+    mkdir_p (spool_dir cfg.state_dir);
+    (* Read-only pre-check before touching the pid lock so a newer or corrupt
+       store fails fast; forward migration itself runs only after acquiring
+       the single-instance lock. *)
+    let precheck_res =
+      match Deploy.read_store_version ~state_dir:cfg.state_dir with
+      | Error m -> Error m
+      | Ok (Some v) when v > Deploy.current_store_version ->
+        Error
+          (Printf.sprintf
+             "%s: store user_version %d is newer than supported version %d (refusing to start)"
+             (Deploy.user_version_path cfg.state_dir) v
+             Deploy.current_store_version)
+      | Ok _ -> Ok ()
+    in
+    match precheck_res with
+    | Error m ->
+      prerr_endline ("pp-cron: " ^ m);
       1
-    | Ok ordered -> (
-      let jobs = Hashtbl.create 17 in
-      List.iter (fun e -> Hashtbl.replace jobs e.job.Spec.name e) ordered;
-      let missing_fire =
-        List.filter (fun name -> not (Hashtbl.mem jobs name)) cfg.fire_now
-      in
-      if missing_fire <> [] then begin
-        List.iter
-          (fun name ->
-             prerr_endline
-               (Printf.sprintf "pp-cron: --fire-now unknown job %S" name))
-          missing_fire;
+    | Ok () -> (
+      match resolve_box ~state_dir:cfg.state_dir ~explicit:cfg.box with
+      | Error m ->
+        prerr_endline ("pp-cron: " ^ m);
         1
-      end
-      else
-        match Sched.single_instance (pid_path cfg.state_dir) with
-        | `Running ->
-          print_endline "pp-cron: already running";
-          0
-        | `Acquired lock ->
-          let stop_flag = ref false and reload_flag = ref false in
-          Sys.set_signal Sys.sighup
-            (Sys.Signal_handle (fun _ -> reload_flag := true));
-          Sys.set_signal Sys.sigterm
-            (Sys.Signal_handle (fun _ -> stop_flag := true));
-          Sys.set_signal Sys.sigint
-            (Sys.Signal_handle (fun _ -> stop_flag := true));
-          Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
-          let now = Unix.gettimeofday () in
-          finalize_crashed_runs ~state_dir:cfg.state_dir ~now;
-          let last_fired = load_last_fired (last_fired_path cfg.state_dir) in
-          let state = make_state ~cfg ~now ~jobs ~ordered ~last_fired in
-          schedule_jobs_into_heap ~include_catchup:true ~now state;
-          List.iter (fun name -> Sched.push state.heap (now, name)) cfg.fire_now;
-          write_jobs_snapshot ~state_dir:cfg.state_dir ~box:cfg.box
-            state.ordered_jobs;
-          write_status ~running_flag:true ~now state;
-          log_msg
-            (Printf.sprintf "started box=%s pid=%d jobs=%d" cfg.box
-               (Unix.getpid ()) (List.length ordered));
-          let ticks = ref 0 in
-          let keep_going () =
-            not !stop_flag
-            && match cfg.max_ticks with Some m -> !ticks < m | None -> true
+      | Ok box -> (
+        let cfg = { cfg with box } in
+        match
+          load_job_table ?doas_conf:cfg.doas_conf ~daemon_user:cfg.daemon_user
+            cfg.jobs_dir
+        with
+        | Error errs ->
+          List.iter (fun e -> prerr_endline ("pp-cron: " ^ e)) errs;
+          1
+        | Ok ordered -> (
+          let jobs = Hashtbl.create 17 in
+          List.iter (fun e -> Hashtbl.replace jobs e.job.Spec.name e) ordered;
+          let missing_fire =
+            List.filter (fun name -> not (Hashtbl.mem jobs name)) cfg.fire_now
           in
-          Fun.protect
-            ~finally:(fun () ->
-              shutdown_children state;
-              Sched.release lock;
-              log_msg "stopped")
-            (fun () ->
-              while keep_going () do
-                if !reload_flag then begin
-                  reload_flag := false;
-                  reload_jobs ~now:(Unix.gettimeofday ()) state
-                end;
-                step ~now:(Unix.gettimeofday ()) state;
-                incr ticks;
-                if keep_going () then
-                  sleep_until_next ~now:(Unix.gettimeofday ()) state
-              done);
-          0))
+          if missing_fire <> [] then begin
+            List.iter
+              (fun name ->
+                 prerr_endline
+                   (Printf.sprintf "pp-cron: --fire-now unknown job %S" name))
+              missing_fire;
+            1
+          end
+          else
+            match Sched.single_instance (pid_path cfg.state_dir) with
+            | `Running ->
+              print_endline "pp-cron: already running";
+              0
+            | `Acquired lock -> (
+              match Deploy.check_and_migrate_store ~state_dir:cfg.state_dir with
+              | Error m ->
+                Sched.release lock;
+                prerr_endline ("pp-cron: " ^ m);
+                1
+              | Ok (from_ver, to_ver) -> (
+                let open_res =
+                  match cfg.log_file with
+                  | None -> Ok ()
+                  | Some path -> open_log_file_res path
+                in
+                match open_res with
+                | Error m ->
+                  Sched.release lock;
+                  prerr_endline ("pp-cron: " ^ m);
+                  1
+                | Ok () ->
+                  let stop_flag = ref false
+                  and reload_flag = ref false
+                  and reopen_flag = ref false in
+                  Sys.set_signal Sys.sighup
+                    (Sys.Signal_handle (fun _ -> reload_flag := true));
+                  Sys.set_signal Sys.sigusr1
+                    (Sys.Signal_handle (fun _ -> reopen_flag := true));
+                  Sys.set_signal Sys.sigterm
+                    (Sys.Signal_handle (fun _ -> stop_flag := true));
+                  Sys.set_signal Sys.sigint
+                    (Sys.Signal_handle (fun _ -> stop_flag := true));
+                  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+                  let now = Unix.gettimeofday () in
+                  if from_ver < to_ver then
+                    log_msg
+                      (Printf.sprintf "migrated store user_version %d -> %d"
+                         from_ver to_ver);
+                  finalize_crashed_runs ~state_dir:cfg.state_dir ~now;
+                  let last_fired = load_last_fired (last_fired_path cfg.state_dir) in
+                  let state = make_state ~cfg ~now ~jobs ~ordered ~last_fired in
+                  schedule_jobs_into_heap ~include_catchup:true ~now state;
+                  List.iter (fun name -> Sched.push state.heap (now, name)) cfg.fire_now;
+                  write_jobs_snapshot ~state_dir:cfg.state_dir ~box:cfg.box
+                    state.ordered_jobs;
+                  write_status ~running_flag:true ~now state;
+                  log_msg
+                    (Printf.sprintf "started box=%s pid=%d jobs=%d" cfg.box
+                       (Unix.getpid ()) (List.length ordered));
+                  let ticks = ref 0 in
+                  let keep_going () =
+                    not !stop_flag
+                    && match cfg.max_ticks with Some m -> !ticks < m | None -> true
+                  in
+                  Fun.protect
+                    ~finally:(fun () ->
+                      shutdown_children state;
+                      Sched.release lock;
+                      log_msg "stopped";
+                      close_log_file ())
+                    (fun () ->
+                      while keep_going () do
+                        if !reopen_flag then begin
+                          reopen_flag := false;
+                          match cfg.log_file with
+                          | Some path -> (
+                            match open_log_file_res path with
+                            | Ok () -> log_msg ("reopened log file " ^ path)
+                            | Error m ->
+                              prerr_endline ("pp-cron: failed reopening: " ^ m))
+                          | None -> log_msg "received SIGUSR1 (logging to stderr)"
+                        end;
+                        if !reload_flag then begin
+                          reload_flag := false;
+                          reload_jobs ~now:(Unix.gettimeofday ()) state
+                        end;
+                        step ~now:(Unix.gettimeofday ()) state;
+                        incr ticks;
+                        if keep_going () then
+                          sleep_until_next ~now:(Unix.gettimeofday ()) state
+                      done);
+                  0)))))
 
 let pid_alive pid =
   if pid <= 0 then false

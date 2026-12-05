@@ -84,6 +84,17 @@ let open_log_file path =
   close_log_file ();
   log_sink := Some oc
 
+let open_log_file_res path : (unit, string) result =
+  try
+    open_log_file path;
+    Ok ()
+  with
+  | Sys_error m -> Error (Printf.sprintf "cannot open log file %s: %s" path m)
+  | Unix.Unix_error (e, fn, arg) ->
+    Error
+      (Printf.sprintf "cannot open log file %s (%s %s: %s)" path fn arg
+         (Unix.error_message e))
+
 let log_msg msg =
   let tm = Unix.gmtime (Unix.gettimeofday ()) in
   let oc = match !log_sink with Some c -> c | None -> stderr in
@@ -730,11 +741,25 @@ let run_daemon (cfg : config) : int =
     mkdir_p (runs_dir cfg.state_dir);
     mkdir_p (outbox_dir cfg.state_dir);
     mkdir_p (spool_dir cfg.state_dir);
-    match Deploy.check_and_migrate_store ~state_dir:cfg.state_dir with
+    (* Read-only pre-check before touching the pid lock so a newer or corrupt
+       store fails fast; forward migration itself runs only after acquiring
+       the single-instance lock. *)
+    let precheck_res =
+      match Deploy.read_store_version ~state_dir:cfg.state_dir with
+      | Error m -> Error m
+      | Ok (Some v) when v > Deploy.current_store_version ->
+        Error
+          (Printf.sprintf
+             "%s: store user_version %d is newer than supported version %d (refusing to start)"
+             (Deploy.user_version_path cfg.state_dir) v
+             Deploy.current_store_version)
+      | Ok _ -> Ok ()
+    in
+    match precheck_res with
     | Error m ->
       prerr_endline ("pp-cron: " ^ m);
       1
-    | Ok (from_ver, to_ver) -> (
+    | Ok () -> (
       match resolve_box ~state_dir:cfg.state_dir ~explicit:cfg.box with
       | Error m ->
         prerr_endline ("pp-cron: " ^ m);
@@ -767,88 +792,85 @@ let run_daemon (cfg : config) : int =
             | `Running ->
               print_endline "pp-cron: already running";
               0
-            | `Acquired lock ->
-              let open_res =
-                match cfg.log_file with
-                | None -> Ok ()
-                | Some path -> (
-                  try
-                    open_log_file path;
-                    Ok ()
-                  with Sys_error m ->
-                    Error (Printf.sprintf "cannot open log file %s: %s" path m))
-              in
-              (match open_res with
-               | Error m ->
-                 Sched.release lock;
-                 prerr_endline ("pp-cron: " ^ m);
-                 1
-               | Ok () ->
-                 let stop_flag = ref false
-                 and reload_flag = ref false
-                 and reopen_flag = ref false in
-                 Sys.set_signal Sys.sighup
-                   (Sys.Signal_handle (fun _ -> reload_flag := true));
-                 Sys.set_signal Sys.sigusr1
-                   (Sys.Signal_handle (fun _ -> reopen_flag := true));
-                 Sys.set_signal Sys.sigterm
-                   (Sys.Signal_handle (fun _ -> stop_flag := true));
-                 Sys.set_signal Sys.sigint
-                   (Sys.Signal_handle (fun _ -> stop_flag := true));
-                 Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
-                 let now = Unix.gettimeofday () in
-                 if from_ver < to_ver then
-                   log_msg
-                     (Printf.sprintf "migrated store user_version %d -> %d"
-                        from_ver to_ver);
-                 finalize_crashed_runs ~state_dir:cfg.state_dir ~now;
-                 let last_fired = load_last_fired (last_fired_path cfg.state_dir) in
-                 let state = make_state ~cfg ~now ~jobs ~ordered ~last_fired in
-                 schedule_jobs_into_heap ~include_catchup:true ~now state;
-                 List.iter (fun name -> Sched.push state.heap (now, name)) cfg.fire_now;
-                 write_jobs_snapshot ~state_dir:cfg.state_dir ~box:cfg.box
-                   state.ordered_jobs;
-                 write_status ~running_flag:true ~now state;
-                 log_msg
-                   (Printf.sprintf "started box=%s pid=%d jobs=%d" cfg.box
-                      (Unix.getpid ()) (List.length ordered));
-                 let ticks = ref 0 in
-                 let keep_going () =
-                   not !stop_flag
-                   && match cfg.max_ticks with Some m -> !ticks < m | None -> true
-                 in
-                 Fun.protect
-                   ~finally:(fun () ->
-                     shutdown_children state;
-                     Sched.release lock;
-                     log_msg "stopped";
-                     close_log_file ())
-                   (fun () ->
-                     while keep_going () do
-                       if !reopen_flag then begin
-                         reopen_flag := false;
-                         match cfg.log_file with
-                         | Some path -> (
-                           try
-                             open_log_file path;
-                             log_msg ("reopened log file " ^ path)
-                           with Sys_error m ->
-                             prerr_endline
-                               (Printf.sprintf
-                                  "pp-cron: failed reopening log file %s: %s"
-                                  path m))
-                         | None -> log_msg "received SIGUSR1 (logging to stderr)"
-                       end;
-                       if !reload_flag then begin
-                         reload_flag := false;
-                         reload_jobs ~now:(Unix.gettimeofday ()) state
-                       end;
-                       step ~now:(Unix.gettimeofday ()) state;
-                       incr ticks;
-                       if keep_going () then
-                         sleep_until_next ~now:(Unix.gettimeofday ()) state
-                     done);
-                 0))))
+            | `Acquired lock -> (
+              match Deploy.check_and_migrate_store ~state_dir:cfg.state_dir with
+              | Error m ->
+                Sched.release lock;
+                prerr_endline ("pp-cron: " ^ m);
+                1
+              | Ok (from_ver, to_ver) -> (
+                let open_res =
+                  match cfg.log_file with
+                  | None -> Ok ()
+                  | Some path -> open_log_file_res path
+                in
+                match open_res with
+                | Error m ->
+                  Sched.release lock;
+                  prerr_endline ("pp-cron: " ^ m);
+                  1
+                | Ok () ->
+                  let stop_flag = ref false
+                  and reload_flag = ref false
+                  and reopen_flag = ref false in
+                  Sys.set_signal Sys.sighup
+                    (Sys.Signal_handle (fun _ -> reload_flag := true));
+                  Sys.set_signal Sys.sigusr1
+                    (Sys.Signal_handle (fun _ -> reopen_flag := true));
+                  Sys.set_signal Sys.sigterm
+                    (Sys.Signal_handle (fun _ -> stop_flag := true));
+                  Sys.set_signal Sys.sigint
+                    (Sys.Signal_handle (fun _ -> stop_flag := true));
+                  Sys.set_signal Sys.sigpipe Sys.Signal_ignore;
+                  let now = Unix.gettimeofday () in
+                  if from_ver < to_ver then
+                    log_msg
+                      (Printf.sprintf "migrated store user_version %d -> %d"
+                         from_ver to_ver);
+                  finalize_crashed_runs ~state_dir:cfg.state_dir ~now;
+                  let last_fired = load_last_fired (last_fired_path cfg.state_dir) in
+                  let state = make_state ~cfg ~now ~jobs ~ordered ~last_fired in
+                  schedule_jobs_into_heap ~include_catchup:true ~now state;
+                  List.iter (fun name -> Sched.push state.heap (now, name)) cfg.fire_now;
+                  write_jobs_snapshot ~state_dir:cfg.state_dir ~box:cfg.box
+                    state.ordered_jobs;
+                  write_status ~running_flag:true ~now state;
+                  log_msg
+                    (Printf.sprintf "started box=%s pid=%d jobs=%d" cfg.box
+                       (Unix.getpid ()) (List.length ordered));
+                  let ticks = ref 0 in
+                  let keep_going () =
+                    not !stop_flag
+                    && match cfg.max_ticks with Some m -> !ticks < m | None -> true
+                  in
+                  Fun.protect
+                    ~finally:(fun () ->
+                      shutdown_children state;
+                      Sched.release lock;
+                      log_msg "stopped";
+                      close_log_file ())
+                    (fun () ->
+                      while keep_going () do
+                        if !reopen_flag then begin
+                          reopen_flag := false;
+                          match cfg.log_file with
+                          | Some path -> (
+                            match open_log_file_res path with
+                            | Ok () -> log_msg ("reopened log file " ^ path)
+                            | Error m ->
+                              prerr_endline ("pp-cron: failed reopening: " ^ m))
+                          | None -> log_msg "received SIGUSR1 (logging to stderr)"
+                        end;
+                        if !reload_flag then begin
+                          reload_flag := false;
+                          reload_jobs ~now:(Unix.gettimeofday ()) state
+                        end;
+                        step ~now:(Unix.gettimeofday ()) state;
+                        incr ticks;
+                        if keep_going () then
+                          sleep_until_next ~now:(Unix.gettimeofday ()) state
+                      done);
+                  0)))))
 
 let pid_alive pid =
   if pid <= 0 then false

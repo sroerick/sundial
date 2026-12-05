@@ -160,9 +160,15 @@ let test_materialize_readonly_and_store_verify () =
            let perm = (Unix.stat f).Unix.st_perm land 0o777 in
            Alcotest.(check int) ("file is mode 0444: " ^ f) 0o444 perm)
         files;
-      (* Re-materializing over 0444 files succeeds idempotently *)
+      (* Re-materializing over 0444 files AND a stale 0444 .tmp succeeds cleanly *)
+      let manifest_tmp = Filename.concat snap "manifest.json.tmp" in
+      let oc_tmp = open_out_bin manifest_tmp in
+      output_string oc_tmp "stale";
+      close_out oc_tmp;
+      Unix.chmod manifest_tmp 0o444;
       let files2 = Lens.materialize_readonly ~root:snap proj in
-      Alcotest.(check int) "re-materialized cleanly" 2 (List.length files2);
+      Alcotest.(check int) "re-materialized cleanly over 0444 and stale .tmp" 2
+        (List.length files2);
       (* Tampering with stored .run record causes load_store_runs to refuse *)
       let rpath = Spec.record_path runs r.run_id in
       let tampered =
@@ -347,6 +353,15 @@ let test_http_lens_readonly_and_confinement () =
           ~headers:(auth admin) ()
       in
       Alcotest.(check int) "400 bad granularity" 400 r_bad_gran.status;
+      List.iter
+        (fun bad_since ->
+           let r_nf =
+             raw_request ~env ~sw ~port ~meth:"GET"
+               ~path:("/api/cron/lens?since=" ^ bad_since)
+               ~headers:(auth admin) ()
+           in
+           Alcotest.(check int) ("400 non-finite since=" ^ bad_since) 400 r_nf.status)
+        [ "nan"; "inf"; "-inf" ];
 
       (* Box token is confined to its own box; foreign box -> 403 *)
       let r_own =
@@ -399,25 +414,45 @@ let test_cli_lens_and_isolation () =
       Alcotest.(check bool) "manifest materialized" true
         (Sys.file_exists (Filename.concat mat_dir "manifest.json")));
 
-  (* Structural isolation: library lens does not depend on daemon/exec/shipper/outbox *)
+  (* Structural isolation: parse the exact (library (name lens) ...) stanza
+     from dune and verify its (libraries ...) list excludes daemon/exec/shipper/outbox *)
   let dune = read_file "dune" in
-  let lens_stanza_idx =
-    let needle = "(name lens)" in
-    let nl = String.length needle and dl = String.length dune in
-    let rec find i =
-      if i + nl > dl then Alcotest.fail "lens library stanza missing in dune"
-      else if String.sub dune i nl = needle then i
-      else find (i + 1)
-    in
-    find 0
+  let forms = Spec.parse_sexp "dune" dune in
+  let lens_libs =
+    List.find_map
+      (function
+        | Spec.List (Spec.Atom ("library", _) :: fields, _) ->
+          let is_lens =
+            List.exists
+              (function
+                | Spec.List ([ Spec.Atom ("name", _); Spec.Atom ("lens", _) ], _) ->
+                  true
+                | _ -> false)
+              fields
+          in
+          if not is_lens then None
+          else
+            List.find_map
+              (function
+                | Spec.List (Spec.Atom ("libraries", _) :: libs, _) ->
+                  Some
+                    (List.filter_map
+                       (function Spec.Atom (s, _) -> Some s | _ -> None)
+                       libs)
+                | _ -> None)
+              fields
+        | _ -> None)
+      forms
   in
-  let stanza =
-    String.sub dune lens_stanza_idx (min 200 (String.length dune - lens_stanza_idx))
+  let lens_libs =
+    match lens_libs with
+    | Some libs -> libs
+    | None -> Alcotest.fail "(library (name lens) (libraries ...)) stanza missing in dune"
   in
   List.iter
     (fun forbidden ->
        Alcotest.(check bool) ("lens does not link " ^ forbidden) false
-         (has_sub stanza forbidden))
+         (List.mem forbidden lens_libs))
     [ "daemon"; "exec"; "shipper"; "outbox" ];
 
   (* Spec pin *)

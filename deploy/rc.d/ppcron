@@ -6,14 +6,15 @@
 #   install -o root -g wheel -m 0555 sundial/deploy/rc.d/ppcron /etc/rc.d/ppcron
 #   rcctl enable ppcron && rcctl start ppcron
 #
-# The daemon runs unprivileged as _ppcron and stays unprivileged. Single
-# instance is enforced by flock on /var/db/pp-cron/pid. Any job requiring
-# root must be named explicitly in /etc/doas.conf; never grant a general
-# doas rule to _ppcron.
+# The daemon runs unprivileged as _ppcron and stays unprivileged. OpenBSD
+# rc.subr(8) automatically selects the "ppcron" login class from
+# /etc/login.conf or /etc/login.conf.d/ppcron when present (do not set
+# daemon_class manually here). Single instance is enforced by flock on
+# /var/db/pp-cron/pid. Any job requiring root must be named explicitly in
+# /etc/doas.conf; never grant a general doas rule to _ppcron.
 
 daemon="/usr/local/bin/pp-cron.exe"
 daemon_user="_ppcron"
-daemon_class="ppcron"
 daemon_flags="run --jobs /etc/pp-cron/jobs --state /var/db/pp-cron --log-file /var/log/pp-cron/pp-cron.log --require-unprivileged"
 
 . /etc/rc.d/rc.subr
@@ -21,7 +22,7 @@ daemon_flags="run --jobs /etc/pp-cron/jobs --state /var/db/pp-cron --log-file /v
 rc_bg=YES
 
 rc_pre() {
-	install -d -o "${daemon_user}" -g "${daemon_user}" -m 0750 /var/db/pp-cron /var/db/pp-cron/spool /var/log/pp-cron
+	install -d -o "${daemon_user}" -g "${daemon_user}" -m 0750 /var/db/pp-cron /var/db/pp-cron/spool /var/log/pp-cron || return 1
 	su -s /bin/sh "${daemon_user}" -c "${daemon} check /etc/pp-cron/jobs" || return 1
 }
 

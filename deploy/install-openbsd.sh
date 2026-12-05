@@ -66,7 +66,7 @@ fi
 # 1. Dedicated unprivileged user: _ppcron, /sbin/nologin, no home (/var/empty).
 if [ "$SKIP_USER" != "1" ]; then
 	if [ "$DRY_RUN" = "1" ]; then
-		run useradd -c "Sundial pp-cron daemon" -d /var/empty -s /sbin/nologin -L ppcron "$DAEMON_USER"
+		run useradd -c "Sundial pp-cron daemon" -d /var/empty -s /sbin/nologin "$DAEMON_USER"
 	elif ! id "$DAEMON_USER" >/dev/null 2>&1; then
 		say "creating unprivileged user $DAEMON_USER (/sbin/nologin, no home)"
 		useradd -c "Sundial pp-cron daemon" -d /var/empty -s /sbin/nologin "$DAEMON_USER"

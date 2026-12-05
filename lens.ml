@@ -382,20 +382,26 @@ let rec mkdir_p dir =
   end
 
 let path_to_file ~root path =
-  match String.split_on_char '.' path with
-  | [] -> Filename.concat root "__root.json"
-  | segs -> (
-    match List.rev segs with
-    | leaf :: rev_dirs ->
-      let dir =
-        List.fold_left Filename.concat root (List.rev rev_dirs)
-      in
-      Filename.concat dir (leaf ^ ".json")
-    | [] -> Filename.concat root "__root.json")
+  let valid_seg s =
+    s <> "" && s <> "." && s <> ".."
+    && not (String.contains s '/')
+    && not (String.contains s '\\')
+    && String.for_all is_space_char s
+  in
+  let segs = String.split_on_char '.' path in
+  if segs = [] || not (List.for_all valid_seg segs) then
+    invalid_arg (Printf.sprintf "Lens.path_to_file: unsafe lens path %S" path);
+  match List.rev segs with
+  | leaf :: rev_dirs ->
+    let dir = List.fold_left Filename.concat root (List.rev rev_dirs) in
+    Filename.concat dir (leaf ^ ".json")
+  | [] -> invalid_arg "Lens.path_to_file: empty path"
 
 let write_readonly_file path content =
   mkdir_p (Filename.dirname path);
   let tmp = path ^ ".tmp" in
+  (if Sys.file_exists tmp then
+     try Unix.unlink tmp with Unix.Unix_error _ -> ());
   let oc = open_out_bin tmp in
   Fun.protect
     ~finally:(fun () -> close_out_noerr oc)
@@ -403,11 +409,12 @@ let write_readonly_file path content =
        output_string oc content;
        output_char oc '\n');
   Unix.chmod tmp 0o444;
-  (if Sys.file_exists path then
-     try Unix.unlink path with Unix.Unix_error _ -> ());
   Unix.rename tmp path
 
 let materialize_readonly ~root (proj : projection) : string list =
+  (match validate_space proj.space with
+   | Ok _ -> ()
+   | Error msg -> invalid_arg ("Lens.materialize_readonly: " ^ msg));
   mkdir_p root;
   let written =
     List.map

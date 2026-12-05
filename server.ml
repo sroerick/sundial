@@ -511,8 +511,8 @@ let read_cron_runs t reqd principal query =
     | None -> None
     | Some value -> (
       match float_of_string_opt (String.trim value) with
-      | Some since -> Some since
-      | None -> raise (Bad_request "since must be a number"))
+      | Some since when Float.is_finite since -> Some since
+      | _ -> raise (Bad_request "since must be a finite number"))
   in
   let verdict =
     match List.assoc_opt "verdict" query with
@@ -564,8 +564,8 @@ let read_cron_lens t reqd principal query =
     | None -> None
     | Some value -> (
       match float_of_string_opt (String.trim value) with
-      | Some since -> Some since
-      | None -> raise (Bad_request "since must be a number"))
+      | Some since when Float.is_finite since -> Some since
+      | _ -> raise (Bad_request "since must be a finite number"))
   in
   let verdict =
     match List.assoc_opt "verdict" query with

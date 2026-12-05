@@ -132,6 +132,54 @@ let test_doas_refuses_unpermitted_and_denied () =
       | Error errs ->
         Alcotest.(check int) "two privileged jobs refused" 2 (List.length errs))
 
+let test_doas_stray_brace_and_omitted_as_and_nopass () =
+  (* Regression 1: stray '}' in doas.conf must return Error and never loop forever *)
+  (match Deploy.parse_doas_conf ~file:"stray.conf" "permit nopass _ppcron } as root\n" with
+   | Ok _ -> Alcotest.fail "stray '}' must fail parsing"
+   | Error errs ->
+     Alcotest.(check bool) "reports unexpected '}'" true
+       (List.exists (fun e -> has_sub e "unexpected '}'") errs));
+
+  with_temp_dir "sundial-doas-target" (fun dir ->
+      let jobs_dir = Filename.concat dir "jobs" in
+      Unix.mkdir jobs_dir 0o755;
+      write_file (Filename.concat jobs_dir "acme.sexp")
+        (job_sexp ~as_root:true
+           ~cmd:{|"/usr/local/bin/acme-client" "-n" "pricklypear.club"|}
+           "acme-renew");
+      let jobs = Result.get_ok (Spec.check_dir jobs_dir) in
+
+      (* Regression 2a: permit without explicit `as <target>` is refused *)
+      let no_as = Filename.concat dir "no-as.conf" in
+      write_file no_as
+        "permit nopass _ppcron cmd /usr/local/bin/acme-client args -n pricklypear.club\n";
+      (match Deploy.verify_jobs_against_doas ~doas_conf:no_as ~require_file:true jobs with
+       | Ok () -> Alcotest.fail "permit without explicit `as` must be refused"
+       | Error errs ->
+         Alcotest.(check bool) "mentions explicit as <target>" true
+           (List.exists (fun e -> has_sub e "explicit `as <target>`") errs));
+
+      (* Regression 2b: permit without `nopass` is refused for non-interactive doas -n *)
+      let no_nopass = Filename.concat dir "no-nopass.conf" in
+      write_file no_nopass
+        "permit _ppcron as root cmd /usr/local/bin/acme-client args -n pricklypear.club\n";
+      (match Deploy.verify_jobs_against_doas ~doas_conf:no_nopass ~require_file:true jobs with
+       | Ok () -> Alcotest.fail "permit without nopass must be refused"
+       | Error errs ->
+         Alcotest.(check bool) "mentions nopass" true
+           (List.exists (fun e -> has_sub e "nopass") errs));
+
+      (* Regression 2c: `deny _ppcron` with omitted `as` matches all targets and denies *)
+      let deny_all = Filename.concat dir "deny-all.conf" in
+      write_file deny_all
+        "permit nopass _ppcron as root cmd /usr/local/bin/acme-client args -n pricklypear.club\n\
+         deny _ppcron\n";
+      match Deploy.verify_jobs_against_doas ~doas_conf:deny_all ~require_file:true jobs with
+      | Ok () -> Alcotest.fail "`deny _ppcron` without `as` must match and deny"
+      | Error errs ->
+        Alcotest.(check bool) "acme-renew denied by blanket deny" true
+          (List.exists (fun e -> has_sub e "acme-renew") errs))
+
 let test_as_root_spec_validation () =
   with_temp_dir "sundial-as-root-spec" (fun dir ->
       let rel = Filename.concat dir "rel.sexp" in
@@ -339,8 +387,12 @@ let test_deploy_artifacts_and_spec () =
   let rc = read_file "deploy/rc.d/ppcron" in
   Alcotest.(check bool) "rc.d uses OpenBSD ksh" true (has_sub rc "#!/bin/ksh");
   Alcotest.(check bool) "rc.d uses _ppcron" true (has_sub rc {|daemon_user="_ppcron"|});
+  Alcotest.(check bool) "rc.d does not manually set daemon_class=" false
+    (has_sub rc "daemon_class=");
   Alcotest.(check bool) "rc.d uses OpenBSD rc.subr" true (has_sub rc ". /etc/rc.d/rc.subr");
   Alcotest.(check bool) "rc.d uses rc_cmd" true (has_sub rc "rc_cmd $1");
+  Alcotest.(check bool) "rc.d rc_pre guards install -d" true
+    (has_sub rc "install -d -o \"${daemon_user}\" -g \"${daemon_user}\" -m 0750 /var/db/pp-cron /var/db/pp-cron/spool /var/log/pp-cron || return 1");
   Alcotest.(check bool) "rc.d runs pp-cron check" true (has_sub rc "check /etc/pp-cron/jobs");
   Alcotest.(check bool) "rc.d enforces --require-unprivileged" true
     (has_sub rc "--require-unprivileged");
@@ -374,6 +426,8 @@ let test_deploy_artifacts_and_spec () =
   let inst = read_file "deploy/install-openbsd.sh" in
   Alcotest.(check bool) "install script creates /sbin/nologin user" true
     (has_sub inst "/sbin/nologin");
+  Alcotest.(check bool) "install script dry-run matches live (no -L ppcron)" false
+    (has_sub inst "-L ppcron");
   Alcotest.(check bool) "install script sets 0755/0700/0640" true
     (has_sub inst "0755" && has_sub inst "0700" && has_sub inst "0640");
 
@@ -392,6 +446,8 @@ let () =
             test_doas_refuses_wildcard_and_shells;
           Alcotest.test_case "refuses unpermitted and denied" `Quick
             test_doas_refuses_unpermitted_and_denied;
+          Alcotest.test_case "stray brace, omitted as, nopass, blanket deny" `Quick
+            test_doas_stray_brace_and_omitted_as_and_nopass;
           Alcotest.test_case "as-root spec validation" `Quick
             test_as_root_spec_validation ] );
       ( "store",

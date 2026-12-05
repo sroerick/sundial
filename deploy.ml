@@ -91,7 +91,7 @@ type doas_rule = {
   action : doas_action;
   options : string list;
   identity : string;
-  target : string;
+  target : string option;
   cmd : string option;
   args : string list option;
 }
@@ -124,6 +124,10 @@ let tokenize_doas_line ~file ~line (raw : string) : (token list, string) result 
         incr i;
         tokens := Brace_group (String.trim inside) :: !tokens
       end
+    end
+    else if raw.[!i] = '}' then begin
+      err := Some (Printf.sprintf "%s:%d: unexpected '}' in doas rule" file line);
+      incr i
     end
     else if raw.[!i] = '"' then begin
       incr i;
@@ -184,8 +188,8 @@ let parse_doas_rule ~file ~line tokens : (doas_rule, string) result =
      | Ok (options, Word identity :: tl) ->
        let target, tl =
          match tl with
-         | Word "as" :: Word tgt :: rest2 -> (tgt, rest2)
-         | _ -> ("root", tl)
+         | Word "as" :: Word tgt :: rest2 -> (Some tgt, rest2)
+         | _ -> (None, tl)
        in
        let cmd, tl =
          match tl with
@@ -242,30 +246,48 @@ let identity_matches ~daemon_user id =
   String.equal id daemon_user || String.equal id (":" ^ daemon_user)
 
 (* Never a general doas rule for the daemon user: every permit rule for
-   _ppcron must name an explicit absolute command path and must not permit
-   a general shell or command wrapper. *)
+   _ppcron must specify an explicit target (`as root`), include `nopass`
+   (daemon spawns non-interactive `doas -n`), name an explicit absolute
+   command path, and never permit a general shell or command wrapper. *)
 let check_doas_rules ~file ~daemon_user (rules : doas_rule list) : string list =
-  List.filter_map
+  List.concat_map
     (fun (r : doas_rule) ->
        if r.action = `Permit && identity_matches ~daemon_user r.identity then
-         match r.cmd with
-         | None ->
-           Some
+         let errs = ref [] in
+         let add m = errs := m :: !errs in
+         (match r.target with
+          | None ->
+            add
+              (Printf.sprintf
+                 "%s:%d: doas rule for %s must specify an explicit `as <target>` \
+                  (omitted `as` matches every user)"
+                 file r.line daemon_user)
+          | Some _ -> ());
+         if not (List.mem "nopass" r.options) then
+           add
              (Printf.sprintf
-                "%s:%d: general doas rule without explicit cmd is forbidden for %s"
-                file r.line daemon_user)
-         | Some c when String.length c = 0 || c.[0] <> '/' ->
-           Some
-             (Printf.sprintf
-                "%s:%d: doas rule for %s must name an absolute command path, got %S"
-                file r.line daemon_user c)
-         | Some c when List.mem c forbidden_general_shells ->
-           Some
-             (Printf.sprintf
-                "%s:%d: doas rule for %s must not grant a general shell or wrapper (%s)"
-                file r.line daemon_user c)
-         | Some _ -> None
-       else None)
+                "%s:%d: doas rule for %s must include `nopass` for non-interactive \
+                 `doas -n`"
+                file r.line daemon_user);
+         (match r.cmd with
+          | None ->
+            add
+              (Printf.sprintf
+                 "%s:%d: general doas rule without explicit cmd is forbidden for %s"
+                 file r.line daemon_user)
+          | Some c when String.length c = 0 || c.[0] <> '/' ->
+            add
+              (Printf.sprintf
+                 "%s:%d: doas rule for %s must name an absolute command path, got %S"
+                 file r.line daemon_user c)
+          | Some c when List.mem c forbidden_general_shells ->
+            add
+              (Printf.sprintf
+                 "%s:%d: doas rule for %s must not grant a general shell or wrapper (%s)"
+                 file r.line daemon_user c)
+          | Some _ -> ());
+         List.rev !errs
+       else [])
     rules
 
 let is_doas_prog p = String.equal p "doas" || String.equal p "/usr/bin/doas"
@@ -332,20 +354,25 @@ let effective_cmd (job : Spec.job) : string list =
 
 let rule_matches ~daemon_user ~target ~cmd ~args (r : doas_rule) =
   identity_matches ~daemon_user r.identity
-  && String.equal r.target target
+  && (match r.target with None -> true | Some t -> String.equal t target)
   && (match r.cmd with None -> true | Some c -> String.equal c cmd)
   && (match r.args with None -> true | Some expected -> expected = args)
 
-(* OpenBSD doas.conf(5) evaluates rules top-to-bottom; the last matching rule wins. *)
+(* OpenBSD doas.conf(5) evaluates rules top-to-bottom; the last matching rule wins.
+   A matching permit rule only authorizes non-interactive `doas -n` when it
+   explicitly carries `nopass` and an explicit target. *)
 let is_permitted ~daemon_user ~target ~cmd ~args (rules : doas_rule list) : bool =
-  let last_action =
+  let last_rule =
     List.fold_left
       (fun acc r ->
-         if rule_matches ~daemon_user ~target ~cmd ~args r then Some r.action
+         if rule_matches ~daemon_user ~target ~cmd ~args r then Some r
          else acc)
       None rules
   in
-  match last_action with Some `Permit -> true | Some `Deny | None -> false
+  match last_rule with
+  | Some { action = `Permit; options; target = Some _; _ } ->
+    List.mem "nopass" options
+  | Some _ | None -> false
 
 let verify_jobs_against_doas ?(daemon_user = default_daemon_user)
     ?(doas_conf = default_doas_conf) ?(require_file = false)

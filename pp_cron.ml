@@ -353,10 +353,10 @@ let parse_lens_args args =
       go rest
     | "--since" :: s :: rest -> (
       match float_of_string_opt (String.trim s) with
-      | Some v ->
+      | Some v when Float.is_finite v ->
         since := Some v;
         go rest
-      | None -> Error "pp-cron lens: --since must be a Unix timestamp")
+      | _ -> Error "pp-cron lens: --since must be a finite Unix timestamp")
     | "--verdict" :: v :: rest -> (
       match v with
       | "ok" | "failed" | "timeout" | "missing" ->
